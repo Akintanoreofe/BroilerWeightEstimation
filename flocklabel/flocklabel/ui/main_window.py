@@ -12,8 +12,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import QDate, QRectF, QSettings, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QDoubleValidator, QKeySequence, QShortcut
+from PySide6.QtCore import QDate, QRectF, QSettings, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QDoubleValidator, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
@@ -22,18 +22,21 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDateEdit, QD
 
 from flocklabel import __version__
 from flocklabel.core.db import Project
-from flocklabel.core.export import export_dataset, export_evaluation
+from flocklabel.core.export import describe_pool, export_dataset, export_evaluation
 from flocklabel.core.parser import parse_name
 from flocklabel.core.video import list_videos, scan_folder
 
+from . import diagnostics
+from .diagnostics import log
 from .loader import ClipLoader
 from .widgets import BOX_COLOR, BOX_NO_WEIGHT, STATUS_COLORS, AnnotationCanvas, BoxItem, DayStrip, FootageCalendar
 
 GUIDE = (
     "<b>1. Make a project.</b> File → New / open project, then choose or create an <i>empty</i> folder "
     "(e.g. Documents/flock_project). Everything you label is saved there as you go.<br><br>"
-    "<b>2. Add videos.</b> File → Import videos → Browse to the folder that holds the videos → Import. "
-    "The preview shows the date and time read from each file name.<br><br>"
+    "<b>2. Add a video folder.</b> File → Add video folder (or the + next to <i>Folder</i>) → Browse → Import. "
+    "The preview shows the date and time read from each file name. Add as many folders as you like; "
+    "the <i>Folder</i> menu at the top left shows one folder or all of them.<br><br>"
     "<b>3. Open a video.</b> Click a bold day on the calendar, then a video in the list below it "
     "(or a block on the strip under the video).<br><br>"
     "<b>4. Find a frame with the bird on the scale.</b> Space plays / pauses, ← → step one frame.<br><br>"
@@ -42,8 +45,10 @@ GUIDE = (
     "<b>6. More frames.</b> Press → to go to the next frame, then D to copy the box and reading from the last "
     "labelled frame. Drag the box if the bird moved; type a new reading if it changed.<br><br>"
     "<b>7. Next video.</b> Click <i>Done</i> when a video is finished (or <i>Skip</i>), then Page Down.<br><br>"
-    "<b>8. Export.</b> File → Export dataset (images + boxes + weights), or Export evaluation set "
-    "(for BroilerWeightEstimation).<br><br>"
+    "<b>8. Add to the pool.</b> File → Add to dataset pool. Pick the folder of videos you just labelled and "
+    "your pool folder (an empty folder the first time). Do this after every batch: new videos are added, "
+    "changed ones updated, nothing is duplicated. File → Add to evaluation pool does the same for "
+    "BroilerWeightEstimation.<br><br>"
     "Quit: ⌘Q (Ctrl+Q on Windows). This guide: F1.")
 
 SHORTCUTS = (
@@ -52,18 +57,48 @@ SHORTCUTS = (
     "D  copy box + reading from the last labelled frame\nEnter  type the scale reading\n"
     "Esc  leave the reading field\nDelete / Backspace  remove this frame's label\n"
     "Page Up / Page Down  previous / next video\nCtrl+Z / Ctrl+Shift+Z  undo / redo\n"
-    "F  fit video to window, mouse wheel  zoom\nCtrl+E  export dataset\n\nOn a Mac, Ctrl is ⌘.")
+    "F  fit video to window, mouse wheel  zoom\nCtrl+E  add to dataset pool\n\nOn a Mac, Ctrl is ⌘.")
 
 
 def progress_callback(dialog: QProgressDialog) -> Callable[[int, int, str], bool]:
     def cb(i: int, n: int, text: str) -> bool:
-        dialog.setMaximum(max(n, 1))
-        dialog.setValue(min(i, max(n, 1)))
+        if n == 0:                      # unknown total (still searching): moving bar
+            dialog.setRange(0, 0)
+        else:
+            dialog.setRange(0, n)
+            dialog.setValue(min(i, n))
         if text:
             dialog.setLabelText(text)
         QApplication.processEvents()
         return not dialog.wasCanceled()
     return cb
+
+
+def start_dir(*candidates) -> str:
+    """First candidate folder that exists right now (an unplugged drive can stall the macOS folder picker)."""
+    for c in candidates:
+        try:
+            if c and Path(c).is_dir():
+                return str(c)
+        except OSError:
+            continue
+    return str(Path.home())
+
+
+def run_dialog(dlg: QDialog) -> int:
+    """exec() a dialog, making sure it is in front (macOS can open it behind the main window)."""
+    dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
+
+    def front():
+        dlg.raise_()
+        dlg.activateWindow()
+
+    QTimer.singleShot(0, front)
+    QTimer.singleShot(250, front)
+    log.info("dialog open: %s", dlg.windowTitle())
+    result = dlg.exec()
+    log.info("dialog closed: %s -> %s", dlg.windowTitle(), result)
+    return result
 
 
 class WeightEdit(QLineEdit):
@@ -93,9 +128,11 @@ class WeightEdit(QLineEdit):
 class ImportDialog(QDialog):
     def __init__(self, parent, start_dir: str, pattern: str):
         super().__init__(parent)
-        self.setWindowTitle("Import videos")
+        self.setWindowTitle("Add video folder")
         self.resize(760, 480)
-        self.folder = QLineEdit(start_dir)
+        self._browse_from = start_dir          # where Browse… opens; nothing is searched until a folder is chosen
+        self.folder = QLineEdit()
+        self.folder.setPlaceholderText("click Browse… and choose the folder that holds your videos")
         browse = QPushButton("Browse…")
         browse.clicked.connect(self._browse)
         self.custom = QLineEdit("" if pattern == "auto" else pattern)
@@ -128,7 +165,8 @@ class ImportDialog(QDialog):
         return self.custom.text().strip() or "auto"
 
     def _browse(self):
-        d = QFileDialog.getExistingDirectory(self, "Folder with your videos", self.folder.text())
+        d = QFileDialog.getExistingDirectory(self, "Folder with your videos",
+                                             start_dir(self.folder.text(), self._browse_from))
         if d:
             self.folder.setText(d)
 
@@ -142,14 +180,20 @@ class ImportDialog(QDialog):
             return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            rels = list_videos(folder, limit=5001)
+            listing = list_videos(folder, limit=5001, time_budget=1.5)   # a quick look, never a long wait
         except OSError as err:
             self.preview.setPlainText(str(err))
             return
         finally:
             QApplication.restoreOverrideCursor()
+        rels = listing.files
         if not rels:
-            self.preview.setPlainText("No videos here (.mp4 .avi .mov .mkv .m4v .asf .dav .h264 .ts).")
+            if listing.complete:
+                self.preview.setPlainText("No videos here (.mp4 .avi .mov .mkv .m4v .asf .dav .h264 .ts).")
+            else:
+                self.preview.setPlainText(f"This folder is very large ({listing.folders_searched}+ subfolders) and no "
+                                          "videos were found in the first seconds. Choose the folder that holds "
+                                          "just the videos.")
             return
         try:
             parsed = [(r, parse_name(Path(r).name, self.pattern())) for r in rels[:300]]
@@ -159,25 +203,38 @@ class ImportDialog(QDialog):
         ok = sum(p is not None for _, p in parsed)
         lines = [f"✓ {p.start:%Y-%m-%d  %H:%M:%S}{'  →  ' + format(p.end, '%H:%M:%S') if p.end else ''}     {r}"
                  if p else f"✗ no date in name (file date used)     {r}" for r, p in parsed[:25]]
-        more = "5000+" if len(rels) > 5000 else str(len(rels))
+        more = f"{len(rels)}+" if not listing.complete else str(len(rels))
         self.preview.setPlainText(f"{more} videos. {ok} of the first {len(parsed)} names have a date and time.\n\n"
                                   + "\n".join(lines))
 
 
 class ExportDialog(QDialog):
-    def __init__(self, parent, kind: str, start_dir: str, days: Optional[tuple[str, str]]):
+    """Choose which labelled videos to add, and the pool folder to add them to."""
+
+    def __init__(self, parent, kind: str, default_pool: str, days: Optional[tuple[str, str]],
+                 folders: list[tuple[Optional[int], str]], current_folder: Optional[int]):
         super().__init__(parent)
         self.kind = kind
-        self.setWindowTitle("Export dataset" if kind == "dataset" else "Export evaluation set")
-        stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
-        self.out = QLineEdit(str(Path(start_dir) / f"{'dataset' if kind == 'dataset' else 'eval'}_{stamp}"))
-        browse = QPushButton("Browse…")
+        self.setWindowTitle("Add to dataset pool" if kind == "dataset" else "Add to evaluation pool")
+        self.setMinimumWidth(640)
+        self.out = QLineEdit(default_pool)
+        browse = QPushButton("Choose…")
         browse.clicked.connect(self._browse)
         row = QHBoxLayout()
         row.addWidget(self.out, 1)
         row.addWidget(browse)
+        self.pool_info = QLabel()
+        self.pool_info.setWordWrap(True)
         form = QFormLayout()
-        form.addRow("Save to", row)
+        form.addRow("Pool folder", row)
+        form.addRow("", self.pool_info)
+
+        self.folder = QComboBox()
+        for sid, label in folders:
+            self.folder.addItem(label, sid)
+        idx = self.folder.findData(current_folder)
+        self.folder.setCurrentIndex(max(0, idx))
+        form.addRow("Videos from", self.folder)
         self.only_done = QCheckBox("Only videos marked Done")
         form.addRow("", self.only_done)
         self.use_dates = QCheckBox("Only these days")
@@ -194,6 +251,10 @@ class ExportDialog(QDialog):
             dr.addWidget(w)
         dr.addStretch(1)
         form.addRow("Dates", dr)
+
+        self.settings_box = QWidget()
+        sf = QFormLayout(self.settings_box)
+        sf.setContentsMargins(0, 0, 0, 0)
         if kind == "dataset":
             self.train, self.val, self.test = QSpinBox(), QSpinBox(), QSpinBox()
             sp = QHBoxLayout()
@@ -204,35 +265,67 @@ class ExportDialog(QDialog):
                 sp.addWidget(QLabel(name))
                 sp.addWidget(sb)
             sp.addStretch(1)
-            form.addRow("Split by video", sp)
+            sf.addRow("Split by video", sp)
             self.seed = QSpinBox()
             self.seed.setRange(0, 999999)
             self.seed.setValue(42)
-            form.addRow("Random seed", self.seed)
+            sf.addRow("Random seed", self.seed)
             self.max_frames = QSpinBox()
             self.max_frames.setRange(0, 100000)
             self.max_frames.setSpecialValueText("all")
-            form.addRow("Frames per video (max)", self.max_frames)
+            sf.addRow("Frames per video (max)", self.max_frames)
             self.crops = QCheckBox("Also save a cropped image of each bird")
-            form.addRow("", self.crops)
+            sf.addRow("", self.crops)
+            form.addRow(self.settings_box)
         else:
-            form.addRow(QLabel("One trimmed clip per video (cropped to the evaluation crop if set), metadata.csv\n"
-                               "with the median reading in kg, and per-frame ground truth for scoring."))
+            form.addRow(QLabel("Each video becomes one trimmed clip (cropped to the evaluation crop if set) with its\n"
+                               "median reading in metadata.csv, plus per-frame ground truth for scoring."))
         lay = QVBoxLayout(self)
         lay.addLayout(form)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        bb.button(QDialogButtonBox.StandardButton.Ok).setText("Export")
+        self.ok = bb.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok.setText("Add to pool")
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
+        self.out.textChanged.connect(self._describe)
+        self._describe()
 
     def _browse(self):
-        d = QFileDialog.getExistingDirectory(self, "Export into", str(Path(self.out.text()).parent))
+        start = self.out.text().strip() or str(Path.home())
+        d = QFileDialog.getExistingDirectory(self, "Pool folder: an existing pool, or an empty folder for a new one",
+                                             start_dir(start, Path(start).parent))
         if d:
-            self.out.setText(str(Path(d) / Path(self.out.text()).name))
+            self.out.setText(d)
+
+    def _describe(self):
+        folder = Path(self.out.text().strip())
+        info, ok, lock = "", True, False
+        try:
+            pool = describe_pool(folder) if folder.is_dir() else None
+        except (OSError, ValueError):
+            pool = None
+        if pool is not None:
+            if pool["kind"] != self.kind:
+                info, ok = f"⚠ This is a {pool['kind']} pool. Choose another folder.", False
+            else:
+                info = (f"Existing pool: {pool['videos']} videos, {pool['frames']} frames, {pool['batches']} batches "
+                        f"so far. New videos are added, changed ones updated, unchanged ones left alone.")
+                lock = True
+                if self.kind == "dataset" and pool.get("ratios"):
+                    r = pool["ratios"]
+                    info += f" Split stays {r[0]:.0%}/{r[1]:.0%}/{r[2]:.0%} (seed {pool['seed']})."
+        elif folder.is_dir() and any(p.name != ".DS_Store" for p in folder.iterdir()):
+            info, ok = "⚠ This folder has other files. Choose an empty folder or an existing pool.", False
+        else:
+            info = "A new pool will be created here. Later batches can be added to the same folder."
+        self.pool_info.setText(info)
+        self.pool_info.setStyleSheet("color:#d64545" if not ok else "")
+        self.ok.setEnabled(ok and bool(self.out.text().strip()))
+        self.settings_box.setEnabled(not lock)
 
     def options(self) -> dict:
-        opts: dict = {"only_done": self.only_done.isChecked()}
+        opts: dict = {"only_done": self.only_done.isChecked(), "source_id": self.folder.currentData()}
         if self.use_dates.isChecked():
             a, b = (d.date().toString("yyyy-MM-dd") for d in (self.date_from, self.date_to))
             opts.update(date_from=min(a, b), date_to=max(a, b))
@@ -242,6 +335,96 @@ class ExportDialog(QDialog):
                         seed=self.seed.value(), max_frames_per_video=self.max_frames.value() or None,
                         write_crops=self.crops.isChecked())
         return opts
+
+
+class FoldersDialog(QDialog):
+    """The video folders in this project: add, relink (moved drive) or remove."""
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("Video folders in this project")
+        self.resize(760, 360)
+        self.list = QListWidget()
+        add = QPushButton("Add folder…")
+        add.clicked.connect(lambda: (self.accept(), win.import_videos()))
+        rescan = QPushButton("Look for new videos")
+        rescan.setToolTip("Import files added to this folder since last time")
+        rescan.clicked.connect(self._rescan)
+        relink = QPushButton("Relink (folder moved)…")
+        relink.clicked.connect(self._relink)
+        remove = QPushButton("Remove from project…")
+        remove.clicked.connect(self._remove)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        btns = QHBoxLayout()
+        for b in (add, rescan, relink, remove):
+            btns.addWidget(b)
+        btns.addStretch(1)
+        btns.addWidget(close)
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.list, 1)
+        lay.addLayout(btns)
+        self._fill()
+
+    def _fill(self):
+        self.list.clear()
+        for s in self.win.project.sources():
+            missing = not Path(s["root"]).is_dir()
+            it = QListWidgetItem(f"{s['name']}   —   {s['n_clips']} videos, {s['n_labelled_clips']} labelled, "
+                                 f"{s['n_frames']} frames\n{s['root']}" + ("\n⚠ folder not found: use Relink" if missing
+                                                                           else ""))
+            it.setData(Qt.ItemDataRole.UserRole, s["id"])
+            if missing:
+                it.setForeground(STATUS_COLORS["skip"])
+            self.list.addItem(it)
+        if self.list.count():
+            self.list.setCurrentRow(0)
+
+    def _selected(self):
+        it = self.list.currentItem()
+        return self.win.project.source(it.data(Qt.ItemDataRole.UserRole)) if it else None
+
+    def _rescan(self):
+        s = self._selected()
+        if s is not None:
+            self.accept()
+            self.win.run_import(s["root"], self.win.project.get_meta("pattern", "auto"))
+
+    def _relink(self):
+        s = self._selected()
+        if s is None:
+            return
+        d = QFileDialog.getExistingDirectory(self, f"New location of '{s['name']}'",
+                                             start_dir(Path(s["root"]).parent))
+        if not d:
+            return
+        sample = self.win.project.clips(source_id=s["id"])[:5]
+        found = sum((Path(d) / c["rel_path"]).exists() for c in sample)
+        if sample and found == 0 and QMessageBox.question(
+                self, "Relink", "None of this folder's videos are in the chosen folder. Relink anyway?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.win.close_clip()
+        self.win.project.relink_source(s["id"], d)
+        self._fill()
+        self.win.refresh_project()
+
+    def _remove(self):
+        s = self._selected()
+        if s is None:
+            return
+        n = self.win.project.sources()
+        info = next((x for x in n if x["id"] == s["id"]), None)
+        if QMessageBox.question(self, "Remove folder", f"Remove '{s['name']}' and its {info['n_clips']} videos from "
+                                f"this project?\nIts labels ({info['n_frames']} frames) are deleted from the project. "
+                                "The video files and any pools you already exported are not touched.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.win.close_clip()
+        self.win.project.remove_source(s["id"])
+        self._fill()
+        self.win.refresh_project()
 
 
 # ----------------------------------------------------------------------- main window
@@ -286,6 +469,21 @@ class MainWindow(QMainWindow):
         left = QWidget()
         ll = QVBoxLayout(left)
         ll.setContentsMargins(6, 6, 0, 6)
+        self.folder_box = QComboBox()
+        self.folder_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.folder_box.setToolTip("Show the videos of one folder, or of all folders in this project")
+        self.folder_box.currentIndexChanged.connect(self._folder_changed)
+        self.source_filter: Optional[int] = None
+        fr = QHBoxLayout()
+        fr.addWidget(QLabel("Folder"))
+        fr.addWidget(self.folder_box, 1)
+        add_folder = QToolButton()
+        add_folder.setText("+")
+        add_folder.setToolTip("Add a video folder (File → Add video folder)")
+        add_folder.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        add_folder.clicked.connect(self.import_videos)
+        fr.addWidget(add_folder)
+        ll.addLayout(fr)
         ll.addWidget(self.calendar)
         ll.addWidget(self.day_title)
         ll.addWidget(self.video_list, 1)
@@ -405,10 +603,11 @@ class MainWindow(QMainWindow):
         act(m, "New / open project…", self.choose_project, "Ctrl+O")
         act(m, "Open last project", self.open_last_project, "Ctrl+Shift+O")
         m.addSeparator()
-        act(m, "Import videos…", self.import_videos, "Ctrl+I")
+        act(m, "Add video folder…", self.import_videos, "Ctrl+I")
+        act(m, "Video folders…", self.show_folders)
         m.addSeparator()
-        act(m, "Export dataset…", lambda: self.export("dataset"), "Ctrl+E")
-        act(m, "Export evaluation set…", lambda: self.export("evaluation"), "Ctrl+Shift+E")
+        act(m, "Add to dataset pool…", lambda: self.export("dataset"), "Ctrl+E")
+        act(m, "Add to evaluation pool…", lambda: self.export("evaluation"), "Ctrl+Shift+E")
         m.addSeparator()
         act(m, "Quit", self.close, QKeySequence.StandardKey.Quit)
         m = mb.addMenu("&Edit")
@@ -425,6 +624,9 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&Help")
         act(m, "Getting started", self.show_guide, "F1")
         act(m, "Keyboard shortcuts", lambda: QMessageBox.information(self, "Keyboard shortcuts", SHORTCUTS))
+        m.addSeparator()
+        act(m, "Show log file (for bug reports)",
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(diagnostics.log_path().parent))))
 
     def _build_shortcuts(self):
         for key, fn in {"Space": self.toggle_play, "Left": lambda: self.step(-1), "Right": lambda: self.step(1),
@@ -446,14 +648,21 @@ class MainWindow(QMainWindow):
         if self.project is None and last and Path(last).is_dir():
             reopen = box.addButton(f"Open {Path(last).name}", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        if reopen is not None and box.clickedButton() is reopen:
-            self.open_project(last)
+        box.setModal(False)                       # never blocks the window, even if it ends up behind it
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        if reopen is not None:
+            box.buttonClicked.connect(lambda b: self.open_project(last) if b is reopen else None)
+        box.show()
+        box.raise_()
+        box.activateWindow()
 
     # ----------------------------------------------------------------- project
     def choose_project(self):
+        last = self.settings.value("last_project", "")
         d = QFileDialog.getExistingDirectory(self, "Project folder (choose an empty folder to start a new project)",
-                                             self.settings.value("last_project", str(Path.home())))
+                                             start_dir(Path(last).parent if last else None))
+        self.raise_()
+        self.activateWindow()
         if d:
             self.open_project(d)
 
@@ -462,6 +671,7 @@ class MainWindow(QMainWindow):
         self.open_project(last) if last and Path(last).is_dir() else self.choose_project()
 
     def open_project(self, folder: str):
+        log.info("open project: %s", folder)
         self.close_clip()
         if self.project:
             self.project.close()
@@ -475,17 +685,56 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"FlockLabel {__version__} — {Path(folder).name}")
         self._undo.clear()
         self._redo.clear()
-        days = sorted(self.project.days_with_footage())
-        self.calendar.set_days(self.project.days_with_footage())
-        if days:
+        self.source_filter = None
+        self.refresh_project()
+        if not self.project.sources():
+            self.statusBar().showMessage("New project. Click + at the top left to add a folder of videos.")
+            self.canvas.show_message("New project.  Click  +  at the top left (next to Folder)\n"
+                                     "to add a folder of videos.")
+        else:
+            self.canvas.show_message("Click a bold day on the calendar, then a video in the list.")
+        log.info("project open: %d folders, %d videos", len(self.project.sources()), len(self.project.clips()))
+
+    def refresh_project(self, select_source: Optional[int] = -1):
+        """Rebuild the folder picker, calendar and lists (``select_source`` -1 keeps the current folder)."""
+        if not self.project:
+            return
+        if select_source != -1:
+            self.source_filter = select_source
+        srcs = self.project.sources()
+        if self.source_filter is not None and self.source_filter not in {s["id"] for s in srcs}:
+            self.source_filter = None
+        self.folder_box.blockSignals(True)
+        self.folder_box.clear()
+        self.folder_box.addItem(f"All folders ({sum(s['n_clips'] for s in srcs)} videos)", None)
+        for s in srcs:
+            missing = "" if Path(s["root"]).is_dir() else "  ⚠ not found"
+            self.folder_box.addItem(f"{s['name']} ({s['n_clips']}){missing}", s["id"])
+            self.folder_box.setItemData(self.folder_box.count() - 1, s["root"], Qt.ItemDataRole.ToolTipRole)
+        self.folder_box.setCurrentIndex(max(0, self.folder_box.findData(self.source_filter)))
+        self.folder_box.blockSignals(False)
+        days = sorted(self.project.days_with_footage(self.source_filter))
+        self.calendar.set_days(self.project.days_with_footage(self.source_filter))
+        cur = self.calendar.selectedDate().toString("yyyy-MM-dd")
+        if days and cur not in days:
+            self.calendar.blockSignals(True)
             self.calendar.setSelectedDate(QDate.fromString(days[0], "yyyy-MM-dd"))
+            self.calendar.blockSignals(False)
+        if days:
             self.on_day_selected()
-            self.statusBar().showMessage(f"{len(days)} days with video. Click a bold day, then a video.", 8000)
+            self.statusBar().showMessage(f"{len(days)} days with video. Click a bold day, then a video.", 6000)
         else:
             self.video_list.clear()
+            self.day_title.setText("No videos yet")
             self.strip.set_day(None, [])
-            self.statusBar().showMessage("New project. File → Import videos to add your footage.")
-            QTimer.singleShot(0, self.import_videos)
+
+    def _folder_changed(self, _=None):
+        self.source_filter = self.folder_box.currentData()
+        self.refresh_project()
+
+    def show_folders(self):
+        if self._need_project():
+            run_dialog(FoldersDialog(self))
 
     def _need_project(self) -> bool:
         if self.project is None:
@@ -496,43 +745,61 @@ class MainWindow(QMainWindow):
     def import_videos(self):
         if not self._need_project():
             return
-        dlg = ImportDialog(self, self.project.get_meta("video_root") or str(Path.home()),
+        last = self.project.get_meta("last_import_folder") or self.project.get_meta("video_root")
+        dlg = ImportDialog(self, start_dir(Path(last).parent if last else None),
                            self.project.get_meta("pattern", "auto"))
-        if not dlg.exec():
-            return
+        if run_dialog(dlg):
+            self.run_import(dlg.folder.text().strip(), dlg.pattern())
+
+    def run_import(self, folder: str, pattern: str):
+        log.info("import folder: %s (pattern %s)", folder, pattern)
         prog = QProgressDialog("Reading videos…", "Stop", 0, 1, self)
         prog.setWindowModality(Qt.WindowModality.WindowModal)
         prog.setMinimumDuration(300)
         prog.setMinimumWidth(560)
         try:
-            rep = scan_folder(self.project, dlg.folder.text().strip(), dlg.pattern(), progress_callback(prog))
+            rep = scan_folder(self.project, folder, pattern, progress_callback(prog))
         except Exception as err:
             prog.close()
+            log.exception("import failed")
             QMessageBox.critical(self, "Import failed", str(err))
             return
         prog.close()
-        msg = f"Added {rep.added} videos ({rep.skipped_existing} were already in the project)."
+        if rep.stopped:
+            QMessageBox.information(self, "Import stopped", f"Stopped. {rep.added} videos were added before "
+                                    "stopping. Add the same folder again later to pick up the rest.")
+            self.refresh_project()
+            return
+        if rep.source_id == 0:
+            QMessageBox.information(self, "No videos", f"No videos were added from\n{folder}\n\n"
+                                    + ("Some files could not be read." if rep.unreadable else "No videos were found."))
+            return
+        msg = (f"Folder '{Path(folder).name}': added {rep.added} videos "
+               f"({rep.skipped_existing} were already in the project).")
         if rep.no_date_in_name:
             msg += (f"\n\n{len(rep.no_date_in_name)} names had no date and time; the file's own date was used:\n"
                     + "\n".join(rep.no_date_in_name[:10]))
         if rep.unreadable:
             msg += f"\n\n{len(rep.unreadable)} could not be read:\n" + "\n".join(rep.unreadable[:10])
+        log.info("import done: %s", msg.replace("\n", " | ")[:500])
         QMessageBox.information(self, "Import finished", msg)
-        self.open_project(str(self.project.folder))
+        self.refresh_project(select_source=rep.source_id)      # show the folder just added
 
     def export(self, kind: str):
         if not self._need_project():
             return
         days = sorted(self.project.days_with_footage())
-        dlg = ExportDialog(self, kind, str(self.project.folder), (days[0], days[-1]) if days else None)
-        if not dlg.exec():
+        folders = [(None, "All folders")] + [(x["id"], f"{x['name']}  ({x['n_labelled_clips']} labelled videos)")
+                                             for x in self.project.sources()]
+        default = self.project.get_meta(f"pool_{kind}") or \
+            str(self.project.folder / ("dataset_pool" if kind == "dataset" else "evaluation_pool"))
+        dlg = ExportDialog(self, kind, default, (days[0], days[-1]) if days else None, folders, self.source_filter)
+        if not run_dialog(dlg):
             return
         out = Path(dlg.out.text().strip())
-        if out.exists() and any(out.iterdir()) and QMessageBox.question(
-                self, "Export", f"{out} is not empty. Write into it anyway?") != QMessageBox.StandardButton.Yes:
-            return
+        log.info("pool export %s -> %s %s", kind, out, dlg.options())
         self.pause()
-        prog = QProgressDialog("Exporting…", "Stop", 0, 1, self)
+        prog = QProgressDialog("Adding to the pool…", "Stop", 0, 1, self)
         prog.setWindowModality(Qt.WindowModality.WindowModal)
         prog.setMinimumDuration(300)
         prog.setMinimumWidth(560)
@@ -541,21 +808,32 @@ class MainWindow(QMainWindow):
             counts = fn(self.project, out, progress=progress_callback(prog), **dlg.options())
         except (ValueError, InterruptedError, OSError) as err:
             prog.close()
-            QMessageBox.warning(self, "Export", str(err))
+            log.warning("pool export stopped: %s", err)
+            QMessageBox.warning(self, "Pool", str(err))
             return
         prog.close()
+        log.info("pool export done: %s", {k: v for k, v in counts.items() if k != "warnings"})
+        self.project.set_meta(f"pool_{kind}", str(out))
+        batch = (f"This batch: {counts['added']} videos added, {counts['updated']} updated, "
+                 f"{counts['unchanged']} unchanged" + (f", {counts['removed']} removed (now skipped or unlabelled)"
+                                                       if counts["removed"] else "") + ".")
+        head = f"{'New pool created.' if counts['new_pool'] else 'Pool updated.'}\n{batch}\n\n"
         if kind == "dataset":
-            msg = (f"Saved {counts['images']} labelled frames from {counts['videos']} videos.\n"
-                   f"Videos per split: {counts['splits']}\n\n{out}")
+            msg = (head + f"The pool now holds {counts['videos']} videos and {counts['images']} labelled frames "
+                   f"(videos per split: {counts['splits']}).\n\n{out}")
         else:
-            msg = (f"Saved {counts['videos']} clips and {counts['boxes']} ground-truth boxes to\n{out}\n\n"
-                   f"Then, in BroilerWeightEstimation/src:\n  python run_eval.py \"{out}\"\n"
+            msg = (head + f"The pool now holds {counts['videos']} clips and {counts['boxes']} ground-truth boxes.\n"
+                   f"{out}\n\nRe-run the pipeline on the whole pool, from BroilerWeightEstimation/src:\n"
+                   f"  python run_eval.py \"{out}\"\n"
                    f"  python evaluate_against_gt.py \"{out / 'ground_truth' / 'gt_boxes.csv'}\" "
                    f"--results-dir \"{out / 'results'}\"")
             if counts["warnings"]:
-                msg += f"\n\n{len(counts['warnings'])} warnings (all in export_info.json):\n" + \
-                       "\n".join(counts["warnings"][:8])
-        QMessageBox.information(self, "Export finished", msg)
+                msg += f"\n\n{len(counts['warnings'])} warnings for this batch:\n" + "\n".join(counts["warnings"][:8])
+        if counts.get("failed"):
+            log.warning("pool export problems: %s", counts["failed"])
+            msg += (f"\n\n⚠ {len(counts['failed'])} video(s) could not be added and were left out "
+                    "(nothing is listed without its file):\n" + "\n".join(counts["failed"][:8]))
+        QMessageBox.information(self, "Pool", msg)
 
     # --------------------------------------------------------------- browsing
     def on_day_selected(self):
@@ -563,7 +841,8 @@ class MainWindow(QMainWindow):
             return
         qd = self.calendar.selectedDate()
         self.day = date(qd.year(), qd.month(), qd.day())
-        clips = self.project.clips(day=self.day.isoformat())
+        clips = self.project.clips(day=self.day.isoformat(), source_id=self.source_filter)
+        names = {x["id"]: x["name"] for x in self.project.sources()} if self.source_filter is None else {}
         self.day_title.setText(f"<b>{self.day:%a %d %b %Y}</b> — {len(clips)} videos")
         self.video_list.clear()
         for c in clips:
@@ -575,9 +854,11 @@ class MainWindow(QMainWindow):
                 text += f"   {c['n_weighed']} labelled" + (f", {need} need reading" if need else "")
             if c["time_source"] != "filename":
                 text += "   (date from file)"
+            if len(names) > 1:
+                text += f"   [{names[c['source_id']]}]"
             it = QListWidgetItem(text)
             it.setData(Qt.ItemDataRole.UserRole, c["id"])
-            it.setToolTip(c["rel_path"])
+            it.setToolTip(str(self.project.clip_path(c)))
             state = c["status"] if c["status"] in ("done", "skip") else ("some" if c["n_labels"] else "todo")
             if state != "todo":
                 it.setForeground(STATUS_COLORS[state])
@@ -589,14 +870,14 @@ class MainWindow(QMainWindow):
 
     def _refresh_lists(self):
         if self.project:
-            self.calendar.set_days(self.project.days_with_footage())
+            self.calendar.set_days(self.project.days_with_footage(self.source_filter))
             if self.day:
                 self.on_day_selected()
 
     def next_clip(self, direction: int):
         if not self.project:
             return
-        clips = self.project.clips()
+        clips = self.project.clips(source_id=self.source_filter)
         if not clips:
             return
         ids = [c["id"] for c in clips]
@@ -656,11 +937,12 @@ class MainWindow(QMainWindow):
         if self.clip is not None and self.clip["id"] == clip_id:
             return
         clip = self.project.clip(clip_id)
-        path = self.project.abs_path(clip["rel_path"])
+        path = self.project.clip_path(clip)
         if not path.exists():
-            QMessageBox.warning(self, "Video not found", f"{path}\n\nIf the folder or drive moved, import it again "
-                                "from the new place (File → Import videos).")
+            QMessageBox.warning(self, "Video not found", f"{path}\n\nIf the folder or drive moved, use "
+                                "File → Video folders… → Relink and choose its new place. Your labels are kept.")
             return
+        log.info("open video: %s", path)
         self.close_clip()
         self.clip = clip
         self.labels = self.project.labels(clip_id)
@@ -716,6 +998,7 @@ class MainWindow(QMainWindow):
         self._update_info()
 
     def _on_load_failed(self, msg: str):
+        log.warning("video failed: %s", msg)
         self.canvas.show_message("This video could not be played")
         QMessageBox.warning(self, "Cannot play video", f"{msg}\n\n{self.clip['rel_path'] if self.clip else ''}")
 
@@ -1013,11 +1296,15 @@ class MainWindow(QMainWindow):
 
 
 def run(argv: list[str]) -> int:
+    path = diagnostics.setup()
+    print(f"FlockLabel log: {path}")
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("FlockLabel")
     app.setOrganizationName("FlockLabel")
     win = MainWindow(show_guide=not argv)
+    win._freeze_timer = diagnostics.start_freeze_recorder(win)
     win.show()
+    win.raise_()
     if argv:
         QTimer.singleShot(0, lambda: win.open_project(argv[0]))
     return app.exec()

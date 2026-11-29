@@ -8,6 +8,7 @@ variable-frame-rate NVR files whose headers report the wrong rate.
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -57,41 +58,84 @@ def iter_frames(path: Path | str, last: Optional[int] = None) -> Iterator[tuple[
 
 @dataclass
 class ImportReport:
+    source_id: int = 0
     added: int = 0
     skipped_existing: int = 0
     no_date_in_name: list[str] = field(default_factory=list)
     unreadable: list[str] = field(default_factory=list)
+    stopped: bool = False
 
 
-def list_videos(folder: Path, limit: Optional[int] = None) -> list[str]:
-    """Relative paths of videos under ``folder``; hidden folders are skipped."""
+SKIP_DIRS = {"library", ".trash", "node_modules", "__pycache__", "_remuxed", "applications", "system"}
+SKIP_SUFFIXES = (".photoslibrary", ".app", ".bundle", ".framework", ".pkg", ".musiclibrary", ".tvlibrary",
+                 ".fcpbundle", ".imovielibrary", ".lrdata", ".xcodeproj")
+
+
+@dataclass
+class VideoListing:
+    files: list[str]
+    complete: bool          # False if stopped by the limit, the time budget or the caller
+    folders_searched: int
+
+
+def list_videos(folder: Path | str, limit: Optional[int] = None, time_budget: Optional[float] = None,
+                on_progress: Optional[Callable[[int, int], bool]] = None) -> VideoListing:
+    """Relative paths of videos under ``folder``.
+
+    Hidden folders and system/app bundles are skipped. The search stops after
+    ``limit`` videos or ``time_budget`` seconds; ``on_progress(folders, videos)``
+    is called every 50 folders and may return ``False`` to stop.
+    """
+    folder = Path(folder)
     found: list[str] = []
-    for root, dirs, files in os.walk(folder):
-        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+    t0 = time.monotonic()
+    n_dirs = 0
+    for root, dirs, files in os.walk(folder, onerror=lambda e: None):
+        n_dirs += 1
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.lower() not in SKIP_DIRS
+                         and not d.lower().endswith(SKIP_SUFFIXES))
         for name in sorted(files):
             if Path(name).suffix.lower() in VIDEO_EXTS and not name.startswith("."):
                 found.append((Path(root) / name).relative_to(folder).as_posix())
                 if limit and len(found) >= limit:
-                    return found
+                    return VideoListing(found, False, n_dirs)
+        if time_budget is not None and time.monotonic() - t0 > time_budget:
+            return VideoListing(found, False, n_dirs)
+        if on_progress is not None and n_dirs % 50 == 0 and on_progress(n_dirs, len(found)) is False:
+            return VideoListing(found, False, n_dirs)
+    return VideoListing(found, True, n_dirs)
     return found
 
 
 def scan_folder(project: Project, folder: Path | str, pattern: str = "auto",
                 progress: Optional[Callable[[int, int, str], bool]] = None) -> ImportReport:
-    """Add every video under ``folder`` to the project.
+    """Add every video under ``folder`` to the project (re-importing a folder adds only new files).
 
     The recording time comes from the file name; when the name has none, the
     file's modification date is used and the clip is marked ``file_date``.
     ``progress(i, n, name)`` may return ``False`` to stop.
     """
     folder = Path(folder)
-    project.set_meta("video_root", str(folder.resolve()))
+    project.set_meta("last_import_folder", str(folder.resolve()))
     project.set_meta("pattern", pattern)
-    files = list_videos(folder)
-    existing = {r[0] for r in project.conn.execute("SELECT rel_path FROM clips")}
     report = ImportReport()
+
+    def searching(n_dirs: int, n_found: int) -> bool:
+        return not progress or progress(0, 0, f"Looking for videos… {n_dirs} folders searched, "
+                                              f"{n_found} videos found") is not False
+
+    listing = list_videos(folder, on_progress=searching)
+    if not listing.complete:
+        report.stopped = True
+        return report
+    files = listing.files
+    if not files:                       # nothing to add: do not register an empty folder
+        return report
+    sid = report.source_id = project.add_source(folder)
+    existing = {r[0] for r in project.conn.execute("SELECT rel_path FROM clips WHERE source_id=?", (sid,))}
     for i, rel in enumerate(files):
         if progress and progress(i, len(files), rel) is False:
+            report.stopped = True
             break
         if rel in existing:
             report.skipped_existing += 1
@@ -108,7 +152,7 @@ def scan_folder(project: Project, folder: Path | str, pattern: str = "auto",
             report.no_date_in_name.append(rel)
         dur = info["n_frames"] / info["fps"] if info["fps"] else 0.0
         end = parsed.end if parsed and parsed.end else start + timedelta(seconds=dur)
-        project.add_clip(rel_path=rel, start_local=start.isoformat(timespec="seconds"),
+        project.add_clip(source_id=sid, rel_path=rel, start_local=start.isoformat(timespec="seconds"),
                          end_local=end.isoformat(timespec="seconds"), fps=info["fps"],
                          n_frames=info["n_frames"], width=info["width"], height=info["height"],
                          time_source=source, readable=int(info["readable"]))
@@ -116,4 +160,8 @@ def scan_folder(project: Project, folder: Path | str, pattern: str = "auto",
         report.added += 1
     if progress:
         progress(len(files), len(files), "")
+    if not project.clips(source_id=sid):        # stopped before anything was added: leave no empty folder
+        with project.tx():
+            project.conn.execute("DELETE FROM sources WHERE id=?", (sid,))
+        report.source_id = 0
     return report

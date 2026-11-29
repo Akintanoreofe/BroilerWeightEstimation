@@ -32,10 +32,12 @@ Quit with ⌘Q (Ctrl+Q on Windows), or Ctrl+C in the Terminal window.
 
 1. **Make a project.** File → New / open project → choose or create an
    empty folder, e.g. `Documents/flock_project`. Labels save there as you go.
-2. **Import videos.** File → Import videos → Browse to the folder with the
-   videos → Import. The preview shows the date and time read from each name,
-   e.g. `2025-10-01_16-59-45_to_16-59-47__ch00__SWF_1000381605376.mp4` gives
-   1 Oct 2025, 16:59:45 to 16:59:47.
+2. **Add a video folder.** File → Add video folder (or **+** next to
+   *Folder*, top left) → Browse → Import. The preview shows the date and time
+   read from each name, e.g.
+   `2025-10-01_16-59-45_to_16-59-47__ch00__SWF_1000381605376.mp4` gives
+   1 Oct 2025, 16:59:45 to 16:59:47. Add as many folders as you have; the
+   *Folder* menu shows one folder or all of them.
 3. **Open a video.** Click a bold day on the calendar, then a video in the
    list (or a block on the strip under the video). It loads in the
    background; 4K files are shown at screen size but boxes are saved in the
@@ -50,7 +52,7 @@ Quit with ⌘Q (Ctrl+Q on Windows), or Ctrl+C in the Terminal window.
    moved, or press Enter and type a new reading if it changed.
 7. **Next video.** Click **Done** (or **Skip** if there is no usable
    weighing), then Page Down.
-8. **Export.** File → Export dataset, or Export evaluation set.
+8. **Add the batch to your pool.** File → Add to dataset pool (see below).
 
 An orange box means the frame has a box but no reading yet; it is not
 exported until it has one.
@@ -70,19 +72,53 @@ exported until it has one.
 | Page Up / Page Down | Previous / next video |
 | ⌘Z / ⌘⇧Z | Undo / redo |
 | F | Fit the video to the window (mouse wheel zooms) |
-| ⌘E | Export dataset |
+| ⌘E | Add to dataset pool |
 | F1 | Getting started |
+
+## Working in batches: many folders, one dataset pool
+
+A **pool** is one dataset folder that grows batch by batch. Typical routine:
+
+1. Add a folder of videos (File → Add video folder) and label it.
+2. File → **Add to dataset pool**. *Videos from*: that folder. *Pool folder*:
+   an empty folder the first time (e.g. `Documents/broiler_dataset`), the
+   same folder every time after. The dialog says what is already in it.
+3. Repeat with the next folder. The app remembers your pool folder.
+
+What happens when you add a batch:
+
+- New videos are added. Videos already in the pool are **updated only if
+  you changed their labels**, and are otherwise left alone. Nothing is
+  duplicated, because each video is identified by its file name.
+- A video you have since marked **Skip**, or whose labels you removed, is
+  taken out of the pool.
+- Each video's train/val/test split is decided by its file name. Adding
+  batches never reshuffles videos already in the pool, so a model trained
+  on an earlier version is never tested on its own training videos.
+- `manifest.csv`, `annotations_coco.json`, `data.yaml` and `sequences/` are
+  rebuilt for the whole pool after each batch. `flocklabel_pool.json` lists
+  every video, where it came from, and the history of batches.
+- Several projects (or computers) can add to the same pool.
+
+**File → Add to evaluation pool** works the same way for BroilerWeightEstimation.
+After each batch, run `run_eval.py` on the whole pool again, then score.
+
+**File → Video folders…** lists the folders in the project. From there:
+
+- **Look for new videos** imports files added to a folder since last time.
+- **Relink** fixes a folder that moved, for example a drive with a new name; the labels are kept.
+- **Remove** takes a folder out of the project. The video files are not touched.
 
 ## Exports
 
-**Dataset** (`File → Export dataset`): `images/` and YOLO `labels/` split into
+**Dataset pool** (`File → Add to dataset pool`): `images/` and YOLO `labels/` split into
 train/val/test **by video**, `annotations_coco.json` with `weight_g` per box,
 `manifest.csv` (one row per frame: box, reading, timestamp, the video's
 median reading), and `sequences/<video>.json` with every labelled frame of a
 video. Filters: only videos marked Done, a date range, a cap on frames per
 video.
 
-**Evaluation set** (`File → Export evaluation set`): one trimmed clip per
+**Evaluation pool** (`File → Add to evaluation pool`): one trimmed clip per
 video in `test_videos/` with `metadata.csv` (median reading in kg), the
 layout `BroilerWeightEstimation` reads, plus `ground_truth/gt_boxes.csv`
 (each frame's own box and reading). Optionally crop all clips with
@@ -112,14 +148,24 @@ python tools/make_demo_data.py demo_videos
 That makes 13 short synthetic clips named like yours. Import `demo_videos`
 into a new project. `demo_videos/demo_ground_truth.json` has the true weights.
 
+## If something goes wrong
+
+The app keeps a log at `~/Library/Logs/FlockLabel/flocklabel.log` on a Mac
+(Help → Show log file opens its folder). If the window ever stops
+responding for 10 seconds, the log records exactly where it was stuck. Send
+the last part of that file with any bug report.
+
 ## Notes
 
 - **Videos that only some players open:** many converted NVR files are H.265
   with an `hev1` tag, which QuickTime refuses. FlockLabel decodes them with
   the FFmpeg inside OpenCV, so they play here even when QuickTime will not.
 - A project is one folder with `flocklabel.sqlite`. Copy it to move between
-  computers. If the video folder moves, import it again from the new place.
-- Projects made with earlier test versions of this app are not compatible;
-  start a new project folder.
+  computers, then use File → Video folders… → Relink if the videos live
+  somewhere else there.
+- Projects made with the previous version open normally and keep their
+  labels; their video folder becomes the first folder in the list.
+- Two different videos with the same file name cannot go into one pool; the app
+  stops and names them.
 - Tests: `python -m pytest -q` (set `FLOCKLABEL_REAL_VIDEO=/path/to/a/video.mp4`
   to include one of your own files).

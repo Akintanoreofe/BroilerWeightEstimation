@@ -330,6 +330,7 @@ class AnnotationCanvas(QGraphicsView):
         self._pix.setPixmap(QPixmap())
         self.set_box(None)
         self.set_crop(None)
+        self.show_message(None)
 
     def show_message(self, text: Optional[str]) -> None:
         if self._message is not None:
