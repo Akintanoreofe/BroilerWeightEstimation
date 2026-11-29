@@ -1,358 +1,175 @@
 # Broiler Weight Estimation
 
-> Forked from [AminNasiri63/BroilerWeightEstimation](https://github.com/AminNasiri63/BroilerWeightEstimation)
+**Non-contact broiler weight estimation from poultry-house video, using a foundation-model teacher distilled into a lightweight YOLOv8 segmentation student that runs on a Raspberry Pi.**
 
-A production-oriented computer vision pipeline for estimating broiler chicken weight from video streams.
-The system is designed for real-world poultry houses, emphasizing robustness, interpretability, and low computational cost.
-
-Unlike deep-learning–heavy solutions, this project focuses on classical CV and geometric modeling, making it suitable for edge deployment, rapid prototyping, and environments with limited labeled data.
+> Forked from [ganhao89/BroilerWeightEstimation](https://github.com/ganhao89/BroilerWeightEstimation), which builds on [AminNasiri63/BroilerWeightEstimation](https://github.com/AminNasiri63/BroilerWeightEstimation).
 
 ---
 
-## Demo Video
+## Overview
 
-https://github.com/user-attachments/assets/fe745700-ba96-4303-a332-41783033921b
+Earlier versions of this project segmented broilers with classical Otsu thresholding. That is cheap, but it is sensitive to lighting, litter colour and touching birds. Large foundation segmentation models such as **SAM 3** handle these cases much better, but they are far too heavy for an edge device in a poultry house.
 
----
+This repository uses **knowledge distillation** to get both:
 
-## Why This Project Matters
-
-- Enables non-contact weight monitoring in poultry farms.
-- Reduces reliance on manual weighing.
-- Designed for continuous, camera-based operation.
-- Prioritizes explainability and engineering simplicity.
-- Relevant Domains: AgTech & Precision Livestock · Edge / Applied Computer Vision.
----
-
-## Features
-
-- **End-to-End Video Pipeline**: Per-video feeder calibration, segmentation, object validation, and outline-based volume estimation.
-- **Classical, Learning-Free Segmentation**: Two-stage Otsu on Lab whiteness, with the original V-channel segmenter retained as a baseline.
-- **Robust Object Selection**: Overlap rejection, boundary-touching instance removal, confidence scoring, and configurable Top-K candidate selection.
-- **Pose-Normalized, Density-Aware Weight Estimation**: Orientation normalization + geometry-based volume computation, converted to weight using configurable broiler density (default: 900 kg/m³).
-- **Structured Outputs**: CSV logging and annotated video output for debugging and offline analysis.
-- **Modular Architecture**: Strategy and Factory patterns enabling extensibility and future DL integration.
-
-## Camera-agnostic pipeline
-
-The current pipeline calibrates each video from the orange feeder (14 in /
-35.56 cm), performs two-stage Otsu segmentation in Lab whiteness, rectifies the
-feeder ellipse, and estimates outline volume in equal slices. It does not read
-camera IDs, `cameras_config.json`, hand-drawn ROIs, or scene masks. The
-`classical` segmenter remains available as a baseline.
-
-```bash
-python src/main.py --video PATH_OR_DIR --segmenter otsu2 --n-slices 20 \
-  --cross-section circular --out results/
-```
-
-`--video` accepts one video or a directory of videos; use `--segmenter
-classical` to compare against the original V-channel implementation.
-Cross-sections are `circular`, `elliptical`, or `profile`. Each video's
-`*_features.csv` preserves per-frame measurements and rejected selected-bird
-frames, including quality metrics, slice widths (JSON), volume in cm³, and
-estimated weight in kg. Calibration requires at least five usable sampled
-feeder fits. `src/defaults.py` contains global physical and ratio defaults;
-`PLANE_CORRECTION` defaults to 1.0. Install `requirements-visualization.txt`
-for the walkthrough notebook and optional slice-figure debug PNGs (enabled
-with `--debug-every N`).
+1. A **teacher** (SAM 3, or Grounded SAM 2) automatically labels broiler and feeder masks in high-resolution (3840 × 2160) farm videos. This replaces manual mask annotation.
+2. The teacher's masks are converted into a YOLO segmentation dataset, and a small **student** (YOLOv8n-seg, ~3.4 M parameters) is trained to reproduce them.
+3. The student runs on a **Raspberry Pi** (NCNN export). Each segmented bird is calibrated to centimetres with the feeder (known 35.56 cm / 14 in diameter), sliced into cylinders to estimate its volume, and converted to weight with a **mass equation fitted against scale readings**.
 
 ---
 
-## Project Structure
-
-```
-├── src
-    ├── main.py                    # Camera-agnostic CLI
-    ├── FeederReference.py         # Multi-frame feeder ellipse calibration
-    ├── BirdSelection.py           # Feeder-relative selection and quality gates
-    ├── SliceVolumeEstimator.py    # Outline-based volume strategies
-    ├── main execution.py          # Legacy entry point
-    ├── VideoProcessorPipeline.py  # Core video processing pipeline
-    ├── CameraLoader.py           # Camera configuration loader
-    ├── SegmentationStrategy.py   # Segmentation implementations (Classical/Deep Learning)
-    ├── ObjectFilterStrategy.py   # Object filtering and scoring logic
-    ├── AreaCalculatorStrategy.py # Volume/weight calculation strategies
-    ├── OutputWriters.py          # Output formatters (CSV)
-    ├── Factories.py              # Factory classes for strategy creation
-    ├── VideoIOClass.py           # Video input/output utilities
-    ├── defaults.py                # Global unit-suffixed defaults
-    ├── cameras_config.json       # Optional legacy configuration
-    ├── broiler_template.png      # Template mask for broiler matching
-    └── cam1.mp4                  # Sample video file
-├── requirements.txt
-└── README.md
-```
----
-
-## Installation
-
-### Prerequisites
-
-- Python 3.9+
-- OpenCV 4.x
-- NumPy
-
-### Dependencies
-
-```bash
-pip install opencv-python numpy
-```
----
-
-## Legacy configuration
-
-The older `main execution.py` and validation runner accept camera/polygon
-configuration for backwards compatibility. The camera-agnostic `src/main.py`
-above does not consume `cameras_config.json`. Legacy camera entries may define:
-
-- `crop`: Region of interest coordinates (x1, y1, x2, y2).
-- `feeder`: Feeder area coordinates (for calibration).
-- `pixel_to_cm`: Pixel-to-centimeter calibration factor.
-
-Example configuration:
-
-```json
-{
-  "cameras": {
-    "cam1": {
-      "crop": {"x1": 1900, "y1": 590, "x2": 3180, "y2": 1475},
-      "feeder": {"x1": 1700, "y1": 700, "x2": 2250, "y2": 1100},
-      "pixel_to_cm": 0.09
-    }
-  }
-}
-```
-### Legacy camera calibration
-
-- The legacy runner detects the feeder in the first frame and uses an enclosing circle. The current `FeederReference` instead fits ellipses across sampled video frames and reports calibration uncertainty.
-
----
-
-## Legacy method overview
-The entry point calibrates the video from its first frame, then processes each frame independently. It creates a binary foreground mask, selects likely single-broiler contours, and estimates each selected bird's mass from calibrated circular slices through its mask. The diagram shows the implemented classical-segmentation path:
+## Knowledge distillation pipeline
 
 ```mermaid
-flowchart TD
-    A(["Start"]) --> B["Open configured video"]
-    B --> C["Read first frame and detect orange feeder"]
-    C --> D{"Feeder detected<br>and measurable?"}
-    D -- No --> E["Stop with calibration error"]
-    D -- Yes --> F["Calculate centimeters per pixel<br>from known 35.56 cm feeder diameter"]
-    F --> G["Read next video frame"]
-    G --> H{"Frame available<br>and within limit?"}
-    H -- No --> Z["Release resources and finish"]
-    H -- Yes --> I["Convert frame to HSV<br>and blur brightness channel"]
-    I --> J["Otsu threshold brightness<br>and remove orange feeder pixels"]
-    J --> K["Clean mask with morphology"]
-    K --> L["Find external contours"]
-    L --> C1["Process next external contour"]
-    C1 --> M{"Contour passes area,<br>size, and border checks?"}
-    M -- No --> Y{"More contours?"}
-    M -- Yes --> N["Distance transform"]
-    N --> O{"Exactly one peak?"}
-    O -- No --> Y
-    O -- Yes --> P["Rotate and align mask"]
-    P --> Q["Compare normal and flipped masks<br>with broiler template"]
-    Q --> X["Store candidate scores"]
-    X --> Y
-    Y -- Yes --> C1
-    Y -- No --> R["Combine scores and keep<br>top-K candidates above threshold"]
-    R --> S["For each selected candidate:<br>measure mask height per image column"]
-    S --> T["Model each column as a circular slice<br>using pixel-to-centimeter scale"]
-    T --> U["Sum slice volumes and multiply<br>by assumed density (900 kg/m³)"]
-    U --> V["Write estimate to CSV<br>and annotate frame"]
-    V --> W["Write annotated video frame"]
-    W --> G
+flowchart LR
+    subgraph T["1 · Teacher labelling (offline, GPU / MacBook)"]
+        direction TB
+        V["Farm videos<br/>3840×2160"] --> S["Frame sampling<br/>uniform / random / motion"]
+        S --> P["Stage 1: pen crop<br/>prompt: 'animal pen'"]
+        P --> M["Stage 2: teacher masks<br/>SAM 3 or Grounded SAM 2<br/>classes: broiler, feeder"]
+    end
+
+    subgraph D["2 · Dataset building"]
+        direction TB
+        Y["Masks → YOLO polygons<br/>(polygon-fidelity check)"] --> SP["Train / val split<br/>by video"]
+    end
+
+    subgraph ST["3 · Student training"]
+        direction TB
+        TR["Fine-tune YOLOv8n-seg<br/>(COCO pretrained)"] --> EV["Student vs teacher<br/>mask IoU · count agreement · latency"]
+    end
+
+    subgraph E["4 · Edge deployment"]
+        direction TB
+        EX["Export NCNN / ONNX"] --> PI["Raspberry Pi<br/>real-time segmentation"]
+    end
+
+    subgraph W["5 · Weight estimation"]
+        direction TB
+        C["Feeder → pixel-to-cm"] --> SL["Slice volume model"]
+        SL --> MA["Fitted mass equation<br/>m = a·V^b"]
+        MA --> KG["Weight (kg)"]
+    end
+
+    M --> Y
+    SP --> TR
+    EV --> EX
+    PI --> C
+    FL["FlockLabel export<br/>scale weights + bird boxes"] -. fit & validate .-> MA
+
+    classDef teacher fill:#e8eefc,stroke:#3b5bdb,color:#1b1b1b
+    classDef student fill:#e6f6ec,stroke:#2b8a3e,color:#1b1b1b
+    classDef weight fill:#fff4e0,stroke:#e67700,color:#1b1b1b
+    class V,S,P,M teacher
+    class TR,EV,EX,PI student
+    class C,SL,MA,KG weight
 ```
 
-Volume estimation approximates each occupied image column as a cylinder slice: the mask's vertical span gives the slice diameter, and the calibrated pixel scale gives its dimensions in centimeters. Summing slice volumes and multiplying by the assumed broiler density produces the estimated mass in kilograms.
+**Why the two-stage teacher?** At 4K, the birds take up only a small part of the frame. The teacher first finds and crops the pen, which holds the scale, feeder and chickens. It then segments inside the crop at full resolution and pastes the masks back into full-frame coordinates. This gives much cleaner masks than prompting the whole frame.
 
+**Why split by video?** Neighbouring frames from the same video are near-duplicates. Splitting by video (or folder) keeps them from leaking between train and validation, so the student's validation scores stay honest.
 
-<img width="224" height="224" alt="broiler_sliced" src="https://github.com/user-attachments/assets/54cb91df-7abb-4148-bed2-62cd404cd057" />
-
+**Mask IoU is not enough.** The student is judged on two things: how well its masks match the teacher's, and how well its masks work for **weight estimation** against scale readings. Small boundary differences can shift volume noticeably.
 
 ---
 
-## Legacy usage
+## Slicing and volume estimation
 
-1. Configure camera parameters in `cameras_config.json`.
-2. Place input video files in the project directory.
-3. (Optional) Adjust the Top-K candidate selection via the `top_k` parameter in the object filtering stage.
-4. Update the video path in `main_execution.py` if needed.
-5. Run the main script:
+<!--
+FIGURE PLACEHOLDER: slicing + volume estimation.
+Suggested content: (a) original frame with the selected bird and the feeder,
+(b) the bird mask aligned to the body axis, (c) the mask cut into n slices with
+their diameters d_i and widths w_i, (d) the 3D cylinder reconstruction.
+Save the image as docs/figures/slicing_volume.png and replace this comment with:
+<p align="center"><img src="docs/figures/slicing_volume.png" width="800" alt="Slicing and volume estimation"></p>
+-->
 
-```bash
-python "main execution.py"
-```
+> 📌 **Figure placeholder:** slicing and volume estimation (to be added as `docs/figures/slicing_volume.png`).
 
-The system processes the input video and saves an annotated output video along with a camera-specific CSV file named `<camera_id>_results.csv`.
+The weight of each selected bird is estimated from its 2D mask:
 
-### Output Format
+1. **Calibrate.** Fit the feeder mask (convex hull, so a bird covering the rim is tolerated). Since its real diameter is 35.56 cm, `p = 35.56 / diameter_px` gives centimetres per pixel. The camera is fixed, so the median over the video is used.
+2. **Align.** Rotate the bird mask so its body axis is horizontal.
+3. **Slice.** Split the occupied columns into *n* equal groups. Each group is a cylinder with diameter *dᵢ* (the mask's vertical span at the group's middle column) and length *wᵢ*.
+4. **Volume.** V = π · Σᵢ (dᵢ·p / 2)² · wᵢ·p  (cm³). Cross-sections are assumed circular, because a top-view camera cannot measure depth.
+5. **Mass.** Instead of guessing a density, the full mass equation **m = a · Vᵇ** is fitted against the FlockLabel scale readings. The fit also searches over mask boundary offset, head/tail trimming, slice count and calibration method. Errors are reported with leave-one-event-out and nested cross-validation.
 
-The CSV output contains the following columns:
-
-| Field        | Description |
-|-------------|-------------|
-| `camera_id` | Camera identifier |
-| `frame_idx` | Frame number |
-| `label`     | Object label (default: `"broiler"`) |
-| `score`     | Combined confidence score |
-| `volume`    | Estimated weight (kg) |
-| `crop_region` | Bounding box coordinates `(x, y, w, h)` |
-
-### Validate Weight Estimates
-
-#### FlockLabel export and notebook
-
-In a remote VS Code workspace, install the pipeline and notebook dependencies
-in the Python environment used by the notebook kernel:
-
-```bash
-python -m pip install -r requirements.txt ipykernel
-```
-
-Open `src/validation_walkthrough.ipynb` in VS Code and select that Python
-kernel. Copy the FlockLabel export into a `dataset` directory at the
-repository root, or set `EXPORT_DIR` in the first code cell to the export
-directory, then run all cells.
-Relative export paths are resolved from the repository root. The root is
-automatically found when the kernel's working directory is inside the
-repository. Otherwise, set `REPO_ROOT` to the absolute remote path of the
-repository folder (containing `src/run_eval.py`), not to the script itself. The
-notebook displays a sample frame, calibration, segmentation mask, filtering and
-weight estimates, then processes every clip, reports validation metrics and
-generates comparison videos. The videos show ground-truth boxes in green and
-estimated boxes in red, including unmatched boxes. The first labeled clip is
-embedded in the notebook; all comparisons are saved under
-`<export>/results/comparisons/`. Some browsers may not support OpenCV's MP4
-codec; open the saved video locally if necessary.
-For each selected bird in the preview frame, the notebook shows its unrotated
-binary mask, that mask overlaid on the original frame, and the aligned mask
-used to calculate its weight. Change `PREVIEW_VIDEO` or `PREVIEW_FRAME` to
-inspect a different frame; no bird masks are shown when none passes selection.
-The slice visualization colors the aligned mask by column group and shows
-the sampled diameters, individual slice volumes, and their total. These
-circular sections are model assumptions, not measured 3D anatomy.
-
-The notebook assumes the clips are already cropped and does not require a
-weighing-platform boundary. It uses the full detected silhouette for mass
-estimation. Cropping does not establish that a bird is weight-bearing on the
-scale; occlusion, multiple birds, edge clipping and segmentation errors can
-invalidate the association with a reading. Review the frames and matches.
-The filter preview reports why contours were rejected before scoring.
-Frame-edge contours are allowed in the notebook by default, assuming the
-dataset contains complete silhouettes. Set `ALLOW_FRAME_EDGE = False` to
-exclude them if birds can be clipped. Multiple distance-transform peaks can
-indicate touching birds, but may also arise from irregular segmentation. The report does not count
-candidates excluded by score or top-K selection.
-
-The optional, disabled-by-default tuning cell tries slice counts and densities
-on matched, labeled scale frames. Supply disjoint calibration and held-out
-event IDs; it ranks by calibration event-level RMSE and reports the held-out
-score only for the selected grid candidate. Set the selected `SLICE_COUNT`
-and `DENSITY` in the setup cell and rerun the pipeline to apply them. Tuning
-and evaluation on the same events is not an independent accuracy assessment.
-The model assumes circular cross-sections inferred from a top-view silhouette,
-not measured depth. `SLICE_COUNT = None` retains the original one-column-per-
-slice calculation; otherwise each group of columns uses its middle column's
-diameter and the group's width.
-
-The expected export structure is:
-
-```text
-export/
-├── test_videos/
-│   ├── metadata.csv    # video_name
-│   └── <video files listed in metadata>
-└── ground_truth/
-    ├── events.csv      # video_name, optional pixel_to_cm
-    └── gt_boxes.csv    # video_name, frame_idx, x, y, w, h, weight_kg, event_id
-```
-
-Boxes use pixel `(x, y, width, height)` coordinates. The pipeline numbers
-frames starting at 1; set `GT_FRAME_OFFSET = 1` for zero-based ground-truth
-frame numbers, or leave it at 0 for one-based numbers. Video names must have
-unique stems. `events.csv` can supply a positive `pixel_to_cm` per video;
-otherwise calibration requires a detectable orange feeder in the first frame.
-Its 14-inch (35.56 cm) diameter divided by its measured pixel diameter gives
-centimeters per pixel. The complete feeder must remain visible after cropping
-and other orange objects can distort detection; if it is absent or not
-reliably measurable, supply a valid `pixel_to_cm` measured for the exported video. A crop
-does not change pixel size, but resizing does.
-The runner reports calibration failures and exits unsuccessfully if any clip
-was skipped. Existing result files are overwritten.
-
-The same processing and evaluation can be run without Jupyter:
-
-```bash
-python src/run_eval.py /path/to/export
-python src/evaluate_against_gt.py /path/to/export/ground_truth/gt_boxes.csv \
-  --results-dir /path/to/export/results --out /path/to/export/results/evaluation \
-  --gt-frame-offset 0
-```
-
-The CLI retains its original all-bird behavior unless `--scale-polygons
-/path/to/polygons.json` is supplied. The JSON maps each exact video name to
-its polygon points, for example `{"clip.mp4": [[30, 45], [420, 40],
-[430, 430], [35, 430]]}`. Use
-`--min-scale-overlap` to configure the optional filter, `--allow-frame-edge`
-to match the notebook's default edge policy, and `--density` and
-`--slices` to match notebook settings; pass the same density to the evaluator
-with `--density`.
-
-The evaluator greedily matches boxes by IoU on the same video and frame.
-Estimates on frames without ground-truth labels are counted as unmatched, not
-necessarily confirmed false positives. Event weight metrics use the median
-of matched scale readings and the median estimate. Fit any suggested density
-on separate calibration events and report accuracy on held-out events.
-
-#### CSV weight validation
-
-To compare estimates with measured weights, add an `actual_weight_kg` column to
-the results CSV, with one measured weight in kilograms on each corresponding
-row. The pipeline's estimated weights are in the `volume` column. Then run:
-
-```bash
-python src/weight_validation.py results/cam1_results.csv
-```
-
-The script reports mean absolute error (MAE), root mean squared error (RMSE),
-mean bias (estimate minus actual), and mean absolute percentage error (MAPE).
-Rows with zero actual weight are excluded from MAPE. For different column
-names, use `--actual-column` and `--estimated-column`.
+See [`broilerseg/docs/method.md`](broilerseg/docs/method.md) and [`broilerseg/docs/methodology.pdf`](broilerseg/docs/methodology.pdf) for the equations and derivations.
 
 ---
 
-## Known Tradeoffs
-**These are deliberate design choices aimed at reliability, transparency, and low deployment cost.**
+## Repository structure
 
-- **Simplified Body Model:** The volume strategies approximate 3D cross-sections from a 2D silhouette; validate these assumptions against scale weights.
-- **Lighting Sensitivity:** Classical segmentation performs best under controlled illumination, which is a common constraint in commercial poultry houses.
-- **Plane Correction:** The feeder rim and bird outline can be at different heights; the global `PLANE_CORRECTION` defaults to 1.0 and requires measured weights for tuning.
-- **Template Dependency:** Shape-based validation relies on orientation-consistent templates, prioritizing precision over recall.
+```
+├── broilerseg/      # Distillation package (teacher labelling, YOLO student, volume, mass model, viz)
+│   ├── notebooks/   # 01 teacher + weight · 02 distillation · 03 student + weight
+│   ├── docs/        # method.md, methodology.pdf, raspberry_pi.md, data_formats.md
+│   └── src/broilerseg/
+├── flocklabel/      # Separate GUI for labelling bird boxes and scale weights in videos
+├── src/             # Original classical (Otsu) pipeline, kept as a baseline
+├── tests/           # Tests for the classical pipeline
+└── docs/figures/    # Figures used in this README
+```
 
 ---
 
-## Practical Notes
+## Quick start
 
-- Continuous per-frame estimation is often unnecessary; sampling frames and top-ranked broilers within a fixed time window can reduce computation without sacrificing monitoring quality.
+```bash
+git clone https://github.com/Akintanoreofe/BroilerWeightEstimation.git
+cd BroilerWeightEstimation/broilerseg
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[all]"
+```
+
+Run the notebooks in order:
+
+| Notebook | Purpose | Input |
+|---|---|---|
+| [`01_sam3_segmentation_and_weight.ipynb`](broilerseg/notebooks/01_sam3_segmentation_and_weight.ipynb) | Teacher masks → fitted mass equation → weights | FlockLabel export |
+| [`02_sam3_to_yolov8_distillation.ipynb`](broilerseg/notebooks/02_sam3_to_yolov8_distillation.ipynb) | Auto-label videos, build the YOLO dataset, train and export the student | Folder of videos |
+| [`03_yolo_segmentation_and_weight.ipynb`](broilerseg/notebooks/03_yolo_segmentation_and_weight.ipynb) | Student masks → weights, comparison with the teacher, Pi files | Saved model + FlockLabel export |
+
+Set `DRY_RUN = True` in the first cell to try any notebook on generated demo data without models or a GPU. For long runs, use the command line instead:
+
+```bash
+broilerseg label  /path/videos  labels/ --frames-per-video 20
+broilerseg build  labels/  yolo_ds/
+broilerseg train  yolo_ds/data.yaml --epochs 100
+broilerseg export runs/broilerseg/student/weights/best.pt
+```
+
+**Teacher choice:** `sam3` (gated, request access on [Hugging Face](https://huggingface.co/facebook/sam3)) or `grounded_sam2` (public). Both run on Apple-silicon Macs through the Hugging Face `transformers` port. See [`broilerseg/README.md`](broilerseg/README.md) for full package documentation and [`broilerseg/docs/raspberry_pi.md`](broilerseg/docs/raspberry_pi.md) for deployment.
 
 ---
 
-## Roadmap
+## Validation data: FlockLabel
 
-- Integration of deep learning models for improved segmentation.
-- Posture-aware frame selection to improve volume-based weight estimation accuracy.
-- Multi-species support with configurable templates.
-- Web interface for configuration and monitoring.
-- Statistical analysis and reporting features.
+[`flocklabel/`](flocklabel/README.md) is a standalone GUI for building the validation dataset. You mark the bird on the scale with a bounding box and record the scale reading. `broilerseg` only reads its exports. The box picks which segmented bird is being weighed, and the reading is the ground truth for fitting and evaluating the mass equation.
+
+---
+
+## Classical baseline
+
+The original learning-free pipeline (two-stage Otsu segmentation, template matching, feeder-ellipse calibration) is still in [`src/`](src/) for comparison:
+
+```bash
+pip install -r requirements.txt
+python src/main.py --video PATH_OR_DIR --segmenter otsu2 --n-slices 20 --cross-section circular --out results/
+```
+
+Its full documentation, including legacy configuration and the validation walkthrough, is in [`src/README_classical_pipeline.md`](src/README_classical_pipeline.md).
+
+---
+
+## Limitations
+
+- **Depth is assumed, not measured.** Circular cross-sections are inferred from a top view. The fitted coefficient *a* absorbs constant shape and perspective effects, but posture still adds variance.
+- **The student inherits the teacher's errors.** Teacher masks are pseudo-labels; review the teacher galleries and "suspect" frames in Notebook 2.
+- **Scale association.** A bird inside the FlockLabel box is not guaranteed to be the only weight on the scale. Occlusion, multiple birds and clipping can invalidate a reading.
+
 ---
 
 ## License
-MIT License.
 
----
-
-## Contributing
-Contributions are welcome! Please feel free to submit a Pull Request.
+MIT. SAM 3 is under Meta's SAM License; acknowledge it if you use it in publications.
