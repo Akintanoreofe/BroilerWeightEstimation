@@ -18,6 +18,14 @@ This repository uses **knowledge distillation** to get both:
 
 ---
 
+## Demo
+
+<p align="center"><img src="docs/figures/weight_demo.gif" width="640" alt="Per-bird weight estimates overlaid on poultry-house video"></p>
+
+*Weight estimates (kg) shown on individual birds in the pen. [Download the MP4](docs/figures/weight_demo.mp4).*
+
+---
+
 ## Knowledge distillation pipeline
 
 ```mermaid
@@ -75,16 +83,9 @@ flowchart LR
 
 ## Slicing and volume estimation
 
-<!--
-FIGURE PLACEHOLDER: slicing + volume estimation.
-Suggested content: (a) original frame with the selected bird and the feeder,
-(b) the bird mask aligned to the body axis, (c) the mask cut into n slices with
-their diameters d_i and widths w_i, (d) the 3D cylinder reconstruction.
-Save the image as docs/figures/slicing_volume.png and replace this comment with:
-<p align="center"><img src="docs/figures/slicing_volume.png" width="800" alt="Slicing and volume estimation"></p>
--->
+<p align="center"><img src="docs/figures/slicing_volume.png" width="900" alt="Slicing and volume estimation, from segmentation masks to the final weight estimate"></p>
 
-> 📌 **Figure placeholder:** slicing and volume estimation (to be added as `docs/figures/slicing_volume.png`).
+*Example from validation video `v00034_20251007_042050.mp4`, frame 7. (1) Teacher/student masks for broilers and the feeder. (2) The bird on the scale. (3) The bird's mask rotated so the body axis is horizontal. (4) The mask cut into 5 slices; yellow lines mark where each slice's diameter is measured. (5) The resulting cylinders. (6) The final equation's numbers: 1.164 kg estimated vs 1.150 kg on the scale (+1.2%).*
 
 The weight of each selected bird is estimated from its 2D mask:
 
