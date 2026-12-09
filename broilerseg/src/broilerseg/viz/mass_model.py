@@ -94,7 +94,7 @@ def plot_model_comparison(report, title: str = "What each part of the equation b
 def plot_parameter_sensitivity(report, title: str = "Best achievable error for each setting"):
     """One panel per searched parameter; the chosen value is highlighted."""
     F, U = _u()
-    sens = parameter_sensitivity(report)
+    sens = {p: g for p, g in parameter_sensitivity(report).items() if len(g) > 1}
     chosen = report.model.as_dict()
     names = {"offset_px": "boundary offset (px)", "trim": "end trim (fraction)",
              "slice_count": "slice count", "calib_method": "calibration method",
@@ -185,7 +185,8 @@ def plot_mask_adjustments(mask: np.ndarray, model: MassModel,
     a = aligned > 0
     tri[a] = (200, 200, 200)
     tri[a & ~trimmed] = (220, 40, 40)
-    image_ax(axes[2], tri, f"End trim {100 * model.trim:.0f}% each end (red = not counted)")
+    image_ax(axes[2], tri, f"End trim {100 * model.trim:.0f}% each end (red = not counted)"
+             if model.trim else "No end trim (whole body counted)")
     prof = mask_slice_profile(trimmed, model.slice_count)
     canvas = np.zeros((*trimmed.shape, 3), float)
     colors = [np.array([0.35, 0.65, 0.95]), np.array([0.95, 0.55, 0.25])]
@@ -210,8 +211,10 @@ def plot_cv_landscape(report, top: int = 25, title: str = "Best configurations (
     """Table-like bar chart of the top configurations."""
     F, U = _u()
     t = report.cv_table.head(top).iloc[::-1]
-    labels = [f"off {r.offset_px:+d} | trim {r.trim:.2f} | n {r.slice_count} | "
-              f"{r.calib_method} / {r.calib_scope} | {r.b_mode}" for r in t.itertuples()]
+    show_trim = report.cv_table.trim.nunique() > 1
+    labels = [f"off {r.offset_px:+d} | " + (f"trim {r.trim:.2f} | " if show_trim else "")
+              + f"n {r.slice_count} | {r.calib_method} / {r.calib_scope} | {r.b_mode}"
+              for r in t.itertuples()]
     fig, ax = plt.subplots(figsize=(12, 0.32 * len(t) + 1.5))
     ax.barh(range(len(t)), t.cv_rmse_kg * F, color=SERIES["teacher"])
     ax.set_yticks(range(len(t)))
@@ -239,7 +242,9 @@ def plot_nested_choices(report, title: str = "Settings chosen when each event is
     if len(n) > 40:
         title += f" (first 40 of {len(n)} events)"
         n = n.head(40)
-    params = ["offset_px", "trim", "slice_count", "calib_method", "calib_scope", "b_mode"]
+    params = ["offset_px", "slice_count", "calib_method", "calib_scope", "b_mode"]
+    if n.trim.nunique() > 1:
+        params.insert(1, "trim")
     fig, axes = plt.subplots(1, 2, figsize=(18, 0.45 * len(n) + 2.5),
                              gridspec_kw={"width_ratios": [2.2, 1]})
     cell = [[str(r[p]) for p in params] for _, r in n.iterrows()]

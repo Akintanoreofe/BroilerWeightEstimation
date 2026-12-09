@@ -191,13 +191,40 @@ def plot_yolo_label_check(image_path: str | Path, label_path: str | Path, ax=Non
 
 
 def plot_weight_dataset_overview(samples: pd.DataFrame,
-                                 title: str = "FlockLabel validation data"):
-    """Scale readings per event, frames per event and the weight distribution."""
+                                 title: str = "FlockLabel validation data",
+                                 sort_by: str = "date"):
+    """Scale readings per event, frames per event and the weight distribution.
+
+    Events are ordered by recording date (``sort_by="date"``, read from the
+    video names) or by weight (``"weight"``); either way the x-axis shows the
+    recording date and time of each event when it is known.
+    """
+    from broilerseg.featuremodels import event_dates
+
     samples = to_display(samples)
-    fig, axes = plt.subplots(1, 3, figsize=(18, 4.8),
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5.6),
                              gridspec_kw={"width_ratios": [2, 1.2, 1]})
-    events = sorted(samples.event_id.unique(), key=lambda e: samples.loc[
-        samples.event_id == e, "weight_kg"].median())
+    dates = event_dates(samples.assign(event_id=samples.event_id.astype(str)))
+    dated = dates.notna().all() and len(dates) > 0
+    med_w = samples.groupby(samples.event_id.astype(str)).weight_kg.median()
+    keys = {e: (dates[str(e)], med_w[str(e)]) if (dated and sort_by == "date")
+            else (med_w[str(e)], 0) for e in samples.event_id.unique()}
+    events = sorted(samples.event_id.unique(), key=lambda e: keys[e])
+    if dated:
+        ticklabels = [f"{dates[str(e)]:%b %d %H:%M}" for e in events]
+        xlab = ("recording date and time" if sort_by == "date"
+                else "recording date and time (events sorted by weight)")
+        day = [dates[str(e)].normalize() for e in events]
+        if sort_by == "date":  # shade alternate days
+            starts = [0] + [k for k in range(1, len(day)) if day[k] != day[k - 1]]
+            for i, s0 in enumerate(starts):
+                e0 = starts[i + 1] if i + 1 < len(starts) else len(day)
+                if i % 2:
+                    for ax in axes[:2]:
+                        ax.axvspan(s0 - 0.5, e0 - 0.5, color="grey", alpha=0.08, lw=0)
+    else:
+        ticklabels = [str(e) for e in events]
+        xlab = "event (sorted by weight; no date found in the video names)"
     rng = np.random.default_rng(0)
     for k, e in enumerate(events):
         y = samples.loc[samples.event_id == e, "weight_kg"].to_numpy()
@@ -205,14 +232,15 @@ def plot_weight_dataset_overview(samples: pd.DataFrame,
                         color=SERIES["actual"])
         axes[0].hlines(np.median(y), k - 0.35, k + 0.35, color=SERIES["pred"], lw=2)
     axes[0].set_xticks(range(len(events)))
-    axes[0].set_xticklabels(events, rotation=70, fontsize=7)
-    axes[0].set_xlabel("event (sorted by weight)")
+    axes[0].set_xticklabels(ticklabels, rotation=90, fontsize=6.5)
+    axes[0].set_xlabel(xlab)
     axes[0].set_ylabel(f"scale reading ({weight_unit()})")
     axes[0].set_title("Per-frame scale readings (orange = event median)")
     cnt = samples.groupby("event_id").size().reindex(events)
     axes[1].bar(range(len(events)), cnt, color=SERIES["neutral"])
     axes[1].set_xticks(range(len(events)))
-    axes[1].set_xticklabels(events, rotation=70, fontsize=7)
+    axes[1].set_xticklabels(ticklabels, rotation=90, fontsize=6.5)
+    axes[1].set_xlabel(xlab)
     axes[1].set_title("Labelled frames per event")
     med = samples.groupby("event_id").weight_kg.median()
     axes[2].hist(med, bins=min(20, max(5, len(med))), color=SERIES["teacher"])

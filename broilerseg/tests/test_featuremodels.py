@@ -65,8 +65,13 @@ def test_model_roundtrip_and_prediction(fitted):
 
 def test_correlation_table_and_dates(fitted):
     ex, feats, scales, rep = fitted
-    t = fm.feature_correlation_table(feats, scales, 0, 0.0, "enclosing_circle", "video")
+    t = fm.feature_correlation_table(feats, scales, 0, 0.0, "enclosing_circle", "video",
+                                     slices=(4, 8, None))
     assert "V, 4 slices" in t and "area" in t and len(t) == ex.records.event_id.nunique()
+    assert sum(c.startswith("V, ") for c in t.columns) == 3
+    with pytest.raises(ValueError, match="not in the feature table"):
+        fm.feature_correlation_table(feats, scales, 0, 0.0, "enclosing_circle", "video",
+                                     slices=(4, 12, None))
     assert fm.parse_video_datetime("v00043_20250927_131719.mp4") == pd.Timestamp(
         2025, 9, 27, 13, 17, 19)
     assert fm.event_dates(ex.records).notna().all()

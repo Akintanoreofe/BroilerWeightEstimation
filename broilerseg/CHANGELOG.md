@@ -165,6 +165,13 @@ First experimental release.
 * `viz` module with 40+ plots; two notebooks; synthetic demo data; CLI.
 
 
+## 0.8.1
+- No end trimming by default (`DEFAULT_TRIMS = (0.0,)`); trim removed from Notebooks 1 and 3,
+  from plot labels and equations. Offset grid widened to -12 ... +12 px.
+- Correlation matrix shows 3 slice counts (`slices=` / `CORR_SLICES`, default 4, 10, per column).
+- Dataset overview plot ordered and labelled by recording date and time.
+- Install cells: branch `main`, folder `broilerseg`.
+
 ## 0.8.0
 - New `broilerseg.featuremodels`: equation families on volume, silhouette area, length and
   maximum width (and optional flock age), all searched over offset / trim / slices /

@@ -365,9 +365,9 @@ class FeatureModel:
                    f"{self.age_origin} / {AGE_SCALE_DAYS:.0f}")
         sc = "one per pixel column" if self.slice_count is None else f"{self.slice_count}"
         return (f"m [{unit}] = {eq}   [{self.family}; V cm^3, A cm^2, L and W cm]; "
-                f"boundary offset {self.offset_px:+d} px, end trim {100 * self.trim:.0f}% "
-                f"each end, slices: {sc}, p from {self.calib_method} ({self.calib_scope} "
-                "median)")
+                f"boundary offset {self.offset_px:+d} px, "
+                + (f"end trim {100 * self.trim:.0f}% each end, " if self.trim else "")
+                + f"slices: {sc}, p from {self.calib_method} ({self.calib_scope} median)")
 
     def as_dict(self) -> dict:
         """Parameters as a flat dictionary (JSON-ready)."""
@@ -655,12 +655,15 @@ def fitted_records_features(report: FeatureFitReport, records: pd.DataFrame) -> 
 def feature_correlation_table(features: pd.DataFrame, scales: pd.DataFrame, offset_px: int = 0,
                               trim: float = 0.0, calib_method: str = "enclosing_circle",
                               calib_scope: str = "video", level: str = "event",
-                              estimates: pd.DataFrame | None = None) -> pd.DataFrame:
+                              estimates: pd.DataFrame | None = None,
+                              slices=(4, 10, None)) -> pd.DataFrame:
     """Wide table for a correlation matrix: weight, V for every slice count, L, W, A.
 
     One row per event (medians over its frames) or per frame. Volumes use the
-    given offset, trim and calibration; ``estimates`` (``sample_id``,
-    ``pred_kg``) adds the model's estimate as a column.
+    given offset, trim and calibration and only the slice counts in ``slices``
+    (``None`` = one slice per pixel column; ``slices=None`` keeps every count
+    in ``features``); ``estimates`` (``sample_id``, ``pred_kg``) adds the
+    model's estimate as a column.
     """
     f = features[(features.offset_px == offset_px) & (np.isclose(features.trim, trim))]
     if f.empty:
@@ -674,6 +677,13 @@ def feature_correlation_table(features: pd.DataFrame, scales: pd.DataFrame, offs
 
     wide = f.pivot_table(index="sample_id", columns="slice_count", values="v_px",
                          aggfunc="first")
+    if slices is not None:
+        want = [_slice_label(k) for k in slices]
+        missing = [w for w in want if w not in wide.columns]
+        if missing:
+            raise ValueError(f"slice counts {missing} are not in the feature table "
+                             f"(available: {list(wide.columns)})")
+        wide = wide[want]
     wide = wide[sorted(wide.columns, key=order)]
     base = f.drop_duplicates("sample_id").set_index("sample_id")
     pp = base.p.reindex(wide.index)

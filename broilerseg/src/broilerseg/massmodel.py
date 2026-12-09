@@ -214,9 +214,9 @@ class MassModel:
         f = 1000 if unit == "g" else 1
         sc = "one per pixel column" if self.slice_count is None else f"{self.slice_count}"
         return (f"m [{unit}] = {self.a * f:.5g} * V^{self.b:.3f}   with V = pi/4 * sum (p*d_i)^2 "
-                f"* p*w_i  [cm^3];  boundary offset {self.offset_px:+d} px, end trim "
-                f"{100 * self.trim:.0f}% each end, slices: {sc}, p from {self.calib_method} "
-                f"({self.calib_scope} median)")
+                f"* p*w_i  [cm^3];  boundary offset {self.offset_px:+d} px, "
+                + (f"end trim {100 * self.trim:.0f}% each end, " if self.trim else "")
+                + f"slices: {sc}, p from {self.calib_method} ({self.calib_scope} median)")
 
     def as_dict(self) -> dict:
         """Parameters as a flat dictionary."""
@@ -227,8 +227,8 @@ class MassModel:
 
 
 # ----------------------------------------------------------------------- features
-DEFAULT_OFFSETS = tuple(range(-8, 9))
-DEFAULT_TRIMS = (0.0, 0.03, 0.06, 0.10)
+DEFAULT_OFFSETS = tuple(range(-12, 13))
+DEFAULT_TRIMS = (0.0,)  # no end trimming by default (kept as an option for old notebooks)
 DEFAULT_SLICES = (None, 4, 5, 6, 8, 10, 12, 15, 20, 30)
 MIN_SLICES = 4
 
