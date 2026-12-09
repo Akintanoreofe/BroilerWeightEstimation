@@ -69,6 +69,8 @@ def plot_segmentation_panels(image: np.ndarray, result: SegmentationResult,
         if union.any():
             axes[k].text(0.01, 0.01, f"area {union.sum():,} px", transform=axes[k].transAxes,
                          color="white", fontsize=9, va="bottom")
+    for k in range(len(CLASS_NAMES) + 1, 4):      # unused panels (two classes)
+        axes[k].axis("off")
     plot_overlay(image, result, ax=axes[4], title="Combined overlay", show_scores=False)
     lm = result.label_map()
     cmap = plt.matplotlib.colors.ListedColormap([(0.1, 0.1, 0.1)]

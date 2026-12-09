@@ -188,3 +188,22 @@ def test_mixed_teacher_routes_classes_and_pen():
     assert set(a.prompts.prompts) == {"broiler", "feeder"}                  # restored
     roi, _ = detect_pen_roi([np.zeros((10, 10, 3), np.uint8)], PenDetector(mt), min_area=0.0)
     assert a.calls[-1] == ["pen"] and b.calls == [["feeder"]]              # pen -> default teacher
+
+
+def test_pen_crop_skipped_for_other_framing(capsys):
+    seen = []
+
+    class Rec:
+        name = "rec"
+
+        def segment(self, img):
+            seen.append(img.shape[:2])
+            return SegmentationResult(img.shape[:2], [])
+
+    seg = CroppedSegmenter(Rec(), PenROI(0.4, 0.0, 1.0, 1.0), ref_size=(3840, 2160))
+    seg.segment(np.zeros((216, 384, 3), np.uint8))         # same 16:9 framing -> cropped
+    seg.segment(np.zeros((480, 704, 3), np.uint8))         # other framing -> whole frame
+    seg.segment(np.zeros((480, 704, 3), np.uint8))
+    assert seen == [(216, 231), (480, 704), (480, 704)]
+    assert seg.last_roi.method == "full_frame"
+    assert capsys.readouterr().out.count("Pen crop skipped") == 1     # warned once

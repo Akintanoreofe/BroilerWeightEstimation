@@ -565,19 +565,27 @@ class CroppedSegmenter:
     redetect : {"once", "every"}
         With a detector: find the pen once per frame size (fixed camera,
         fast) or in every frame.
+    ref_size : (width, height), optional
+        Frame size the fixed ``roi`` was measured on. Frames with a different
+        shape (aspect ratio more than 5 % off), e.g. FlockLabel clips already
+        framed on the pen, are segmented whole instead of being cropped with
+        a region that does not fit them; ``last_roi.method`` is then
+        ``"full_frame"`` and a warning is printed once.
 
     Other attributes (``device``, ``imgsz``, ...) are passed through to ``inner``.
     """
 
     def __init__(self, inner: Segmenter, roi: PenROI | None = None, detector=None,
                  mask_outside: bool = False, margin: float = 0.03,
-                 redetect: str = "once") -> None:
+                 redetect: str = "once", ref_size: tuple[int, int] | None = None) -> None:
         self.inner = inner
         self.roi = roi
         self.detector = detector
         self.mask_outside = mask_outside
         self.margin = margin
         self.redetect = redetect
+        self.ref_size = tuple(ref_size) if ref_size else None
+        self._warned: set = set()
         self._cache: dict[tuple[int, int], PenROI] = {}
         self.last_roi: PenROI | None = None
         self.name = f"{getattr(inner, 'name', 'segmenter')} on pen crop"
@@ -590,6 +598,8 @@ class CroppedSegmenter:
     def roi_for(self, image_rgb: np.ndarray) -> PenROI:
         """Return the region used for this image."""
         if self.roi is not None:
+            if self.ref_size and not self._fits(image_rgb.shape):
+                return PenROI.full_frame()
             return self.roi
         if self.detector is None:
             return PenROI.full_frame()
@@ -597,6 +607,16 @@ class CroppedSegmenter:
         if self.redetect == "every" or key not in self._cache:
             self._cache[key] = detect_pen_roi([image_rgb], self.detector, self.margin)[0]
         return self._cache[key]
+
+    def _fits(self, shape) -> bool:
+        h, w = shape[:2]
+        rw, rh = self.ref_size
+        ok = abs((w / h) / (rw / rh) - 1) <= 0.05
+        if not ok and (w, h) not in self._warned:
+            self._warned.add((w, h))
+            print(f"Pen crop skipped for {w} x {h} frames: the saved pen region was measured on "
+                  f"{rw} x {rh} frames (different framing). These frames are segmented whole.")
+        return ok
 
     def segment_crop(self, image_rgb: np.ndarray
                      ) -> tuple[np.ndarray, SegmentationResult, PenROI]:

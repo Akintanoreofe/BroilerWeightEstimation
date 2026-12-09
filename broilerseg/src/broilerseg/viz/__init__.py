@@ -29,6 +29,15 @@ from broilerseg.viz.dataset import (
     plot_weight_dataset_overview,
     plot_yolo_label_check,
 )
+from broilerseg.viz.featurefit import (
+    plot_correlation_matrix,
+    plot_family_comparison,
+    plot_feature_scatter,
+    plot_offset_profile,
+    plot_per_event_by_date,
+    plot_slice_effect,
+    plot_weight_over_time,
+)
 from broilerseg.viz.mass_model import (
     plot_cv_landscape,
     plot_density_estimate,
@@ -97,6 +106,13 @@ from broilerseg.viz.volume import (
 )
 
 __all__ = [
+    "plot_correlation_matrix",
+    "plot_family_comparison",
+    "plot_feature_scatter",
+    "plot_offset_profile",
+    "plot_per_event_by_date",
+    "plot_slice_effect",
+    "plot_weight_over_time",
     "blend_masks",
     "plot_accuracy_overview",
     "plot_alignment",

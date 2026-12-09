@@ -444,6 +444,12 @@ def load_student(model_dir: str | Path, fmt: str = "pt", conf: float = 0.25,
     if use_crop and card.get("pen_roi"):
         from broilerseg.roi import CroppedSegmenter, PenROI
 
+        ref = card.get("pen_roi_frame_size")
+        if not ref and (p / "pen_rois.csv").is_file():     # older cards: most common video size
+            sizes = pd.read_csv(p / "pen_rois.csv")[["width", "height"]]
+            sizes = sizes[(sizes.width > 0) & (sizes.height > 0)]
+            ref = tuple(sizes.value_counts().index[0]) if len(sizes) else None
         seg = CroppedSegmenter(seg, PenROI.from_dict(card["pen_roi"]),
-                               mask_outside=bool(card.get("pen_mask_outside", False)))
+                               mask_outside=bool(card.get("pen_mask_outside", False)),
+                               ref_size=tuple(int(v) for v in ref) if ref else None)
     return seg, card

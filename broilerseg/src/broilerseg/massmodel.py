@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import warnings
 from dataclasses import dataclass, field
 
 import cv2
@@ -87,6 +88,54 @@ def _volume_px_from_aligned(aligned: np.ndarray, trim: float, slice_count) -> fl
         return 0.0
     d = (prof["y_max"] - prof["y_min"] + 1).astype(float)
     return float(np.pi / 4 * np.sum(d ** 2 * prof["thickness_px"]))
+
+
+def _column_extents(aligned: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Top and bottom row of every occupied column of an aligned mask."""
+    a = np.asarray(aligned) > 0
+    cols = np.flatnonzero(a.any(axis=0))
+    if not len(cols):
+        return np.array([], int), np.array([], int)
+    v = a[:, cols]
+    top = v.argmax(axis=0)
+    bottom = a.shape[0] - 1 - np.flipud(v).argmax(axis=0)
+    return top, bottom
+
+
+def _volumes_from_extents(top, bottom, trims, slice_counts) -> dict:
+    """``v_px`` for every (trim, slice count); identical to :func:`_volume_px_from_aligned`."""
+    out = {}
+    n_all = len(top)
+    for tr in trims:
+        k = int(round(tr * n_all)) if tr > 0 else 0
+        if k == 0 or 2 * k >= n_all:
+            t, b = top, bottom
+        else:
+            t, b = top[k:n_all - k], bottom[k:n_all - k]
+        n = len(t)
+        for sc in slice_counts:
+            if n == 0:
+                out[(tr, sc)] = 0.0
+                continue
+            count = n if sc is None else min(int(sc), n)
+            edges = np.linspace(0, n, count + 1, dtype=int)
+            samples = (edges[:-1] + edges[1:] - 1) // 2
+            d = (b[samples] - t[samples] + 1).astype(float)
+            out[(tr, sc)] = float(np.pi / 4 * np.sum(d ** 2 * np.diff(edges)))
+    return out
+
+
+def shape_size_px(aligned: np.ndarray) -> tuple[float, float, float]:
+    """Return length, maximum width and area (px) of an aligned mask.
+
+    Length = occupied columns, maximum width = tallest column.
+    """
+    a = np.asarray(aligned) > 0
+    cols = a.any(axis=0)
+    if not cols.any():
+        return 0.0, 0.0, 0.0
+    heights = a.sum(axis=0)
+    return float(cols.sum()), float(heights.max()), float(a.sum())
 
 
 def shape_volume_px(mask: np.ndarray, offset_px: int = 0, trim: float = 0.0,
@@ -178,14 +227,50 @@ class MassModel:
 
 
 # ----------------------------------------------------------------------- features
-def build_feature_table(experiment, offsets=(-4, -2, 0, 2, 4), trims=(0.0, 0.05, 0.10, 0.15),
-                        slice_counts=(None, 5, 10, 15, 20, 30), progress: bool = True
-                        ) -> pd.DataFrame:
-    """Slice volume (px^3) of every bird for every (offset, trim, slice count).
+DEFAULT_OFFSETS = tuple(range(-8, 9))
+DEFAULT_TRIMS = (0.0, 0.03, 0.06, 0.10)
+DEFAULT_SLICES = (None, 4, 5, 6, 8, 10, 12, 15, 20, 30)
+MIN_SLICES = 4
+
+
+def build_feature_table(experiment, offsets=DEFAULT_OFFSETS, trims=DEFAULT_TRIMS,
+                        slice_counts=DEFAULT_SLICES, progress: bool = True,
+                        min_slices: int = MIN_SLICES) -> pd.DataFrame:
+    """Slice volume (px^3) and size of every bird for every (offset, trim, slice count).
 
     ``experiment`` is a :class:`broilerseg.experiments.WeightExperiment` that
     has been run (its cleaned bird masks are reused; nothing is re-segmented).
+    Besides ``v_px`` every row has the bird's ``length_px``, ``width_px``
+    (maximum width) and ``area_px`` after the boundary offset (they do not
+    depend on the trim or the slice count). Slice counts below ``min_slices``
+    are dropped: a body cut into 1-3 cylinders is too coarse to be meaningful.
     """
+    # None (e.g. a notebook setting left empty) means "use the default grid".
+    offsets = DEFAULT_OFFSETS if offsets is None else offsets
+    trims = DEFAULT_TRIMS if trims is None else trims
+    slice_counts = DEFAULT_SLICES if slice_counts is None else slice_counts
+    few = [k for k in slice_counts if k is not None and int(k) < min_slices]
+    if few:
+        warnings.warn(f"slice counts {few} are below {min_slices} and were dropped", stacklevel=2)
+        slice_counts = [k for k in slice_counts if k is None or int(k) >= min_slices]
+    if not len(offsets) or not len(trims) or not len(slice_counts):
+        raise ValueError("offsets, trims and slice_counts each need at least one value")
+    bad = [o for o in offsets if float(o) != int(o)]
+    if bad:
+        raise ValueError(
+            f"offsets must be whole pixels, got {bad}. The mask is grown or shrunk by a "
+            "disc of whole-pixel radius, so 0.5-0.9 would act as 0 and 1.1-1.4 as 1 "
+            "(duplicate rows). Use e.g. [-2, -1, 0, 1, 2, 3, 4, 6].")
+    offsets = sorted({int(o) for o in offsets})
+    trims = sorted({float(t) for t in trims})
+    slice_counts = list(dict.fromkeys(slice_counts))
+    n_shape = len(offsets) * len(trims) * len(slice_counts)
+    if n_shape > 1000:
+        warnings.warn(
+            f"{n_shape} shape combinations (x 9 calibrations, x 2 for free/fixed b). "
+            "The search and especially nested CV scale with this number, and a larger "
+            "search makes the selected configuration's LOEO error more optimistic.",
+            stacklevel=2)
     rec = experiment.records
     ids = [int(s) for s in rec.sample_id if int(s) in experiment.birds]
     meta = rec.set_index("sample_id")
@@ -198,18 +283,25 @@ def build_feature_table(experiment, offsets=(-4, -2, 0, 2, 4), trims=(0.0, 0.05,
             it = tqdm(ids, desc="Shape features")
         except ImportError:  # pragma: no cover
             pass
+    pad = max(abs(o) for o in offsets) + 2
     for sid in it:
-        mask = experiment.birds[sid].mask
+        mask = np.asarray(experiment.birds[sid].mask) > 0
+        ys, xs = np.nonzero(mask)
+        if len(ys):  # crop to the bird (same result, much faster on 4K frames)
+            mask = mask[max(0, ys.min() - pad):ys.max() + pad + 1,
+                        max(0, xs.min() - pad):xs.max() + pad + 1]
         m = meta.loc[sid]
         for off in offsets:
             aligned, _ = align_mask(adjust_mask(mask, off))
+            length, width, area = shape_size_px(aligned)
+            vols = _volumes_from_extents(*_column_extents(aligned), trims, slice_counts)
             for tr in trims:
                 for k in slice_counts:
                     rows.append({"sample_id": sid, "event_id": str(m.event_id),
                                  "video_name": m.video_name, "actual_kg": float(m.actual_kg),
                                  "offset_px": int(off), "trim": float(tr),
-                                 "slice_count": _slice_label(k),
-                                 "v_px": _volume_px_from_aligned(aligned, tr, k)})
+                                 "slice_count": _slice_label(k), "v_px": vols[(tr, k)],
+                                 "length_px": length, "width_px": width, "area_px": area})
     return pd.DataFrame(rows)
 
 

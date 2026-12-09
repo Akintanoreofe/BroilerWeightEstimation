@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.4 (2026-11-25)
+
+* The saved pen crop is only applied to frames with the framing it was measured on. Frames
+  with another aspect ratio (FlockLabel test clips already zoomed on the pen) are segmented
+  whole; before, the crop cut off the feeder and most birds. `CroppedSegmenter(ref_size=...)`;
+  `load_student` reads it from the card (`pen_roi_frame_size`) or from `pen_rois.csv`.
+* `plot_segmentation_panels`: the unused panel is hidden with two classes.
+
+## 0.6.3 (2026-11-25)
+
+* `plot_feeder_calibration` no longer fails on a frame where no feeder was found; it says so.
+
 ## 0.6.2 (2026-11-25)
 
 * `patch_nms_time_limit(cpu_on_mps=True)`: when training on the Apple GPU, Ultralytics'
@@ -151,3 +163,19 @@ First experimental release.
 * Resumable SAM 3 auto-labelling of video folders; YOLO-seg dataset builder split by video.
 * YOLOv8-seg student training, teacher-student comparison, benchmarking, NCNN/ONNX export.
 * `viz` module with 40+ plots; two notebooks; synthetic demo data; CLI.
+
+
+## 0.8.0
+- New `broilerseg.featuremodels`: equation families on volume, silhouette area, length and
+  maximum width (and optional flock age), all searched over offset / trim / slices /
+  calibration, with fast nested leave-one-event-out CV, label-free robust frame weights,
+  selection by MAPE or RMSE; `FeatureModel` (same interface as `MassModel`),
+  `load_mass_model`, `feature_correlation_table`, `slice_effect`, date parsing.
+- `build_feature_table`: adds `length_px`, `width_px`, `area_px`; drops slice counts below 4;
+  default grid offsets -8..+8 px, slices >= 4; crops masks before morphology (faster).
+- New plots: correlation matrix, weight vs features, slice effect, family comparison,
+  offset profile, per-event plot ordered by date, weight and error over time.
+- Notebook 3: sections 5c (correlation matrix) and 5d (equation families), date-based
+  event plots; Notebook 4 and the curation module removed.
+- 0.6.6: whole-pixel offsets enforced in `build_feature_table`; large-grid warning.
+- 0.6.5: `build_feature_table` accepts None for its grid settings.

@@ -63,7 +63,11 @@ def plot_feeder_calibration(image: np.ndarray, cal: Calibration, feeder_mask: np
                     f" {v:.1f}px -> {cal.diameter_cm / v:.4f} cm/px", va="center", fontsize=8)
     ax.set_xlabel("feeder diameter (px)")
     ax.set_title(f"Methods (used: {cal.method})")
-    ax.set_xlim(0, np.nanmax(vals) * 1.8 if np.isfinite(np.nanmax(vals)) else 1)
+    finite = [v for v in vals if np.isfinite(v)]
+    ax.set_xlim(0, max(finite) * 1.8 if finite else 1)
+    if not finite:
+        ax.text(0.5, 0.5, "no feeder found:\nno pixel-to-cm scale", ha="center", va="center",
+                transform=ax.transAxes, color="red")
     fig.suptitle(f"{title}   |   pixel_to_cm = {cal.pixel_to_cm:.5f} cm/px "
                  f"({1 / cal.pixel_to_cm if cal.ok else float('nan'):.2f} px/cm)",
                  fontweight="bold")

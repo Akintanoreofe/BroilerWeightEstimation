@@ -142,7 +142,7 @@ def make_demo_data(out_dir: str | Path, n_events: int = 6, frames_per_event: int
     px_to_cm = FEEDER_DIAMETER_CM / (2 * fr)
     meta, gt, events = [], [], []
     for e in range(n_events):
-        name = f"v{e:05d}_20251001_1200{e:02d}.mp4"
+        name = f"v{e:05d}_202510{1 + 2 * (e // 2):02d}_{9 + 4 * (e % 2):02d}{e:02d}00.mp4"
         scale = (200, 120, 520, 400)
         feeder = ((280, 200), fr)
         a = rng.uniform(55, 72)
