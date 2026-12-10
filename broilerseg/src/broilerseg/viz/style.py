@@ -98,29 +98,27 @@ _WEIGHT = {"unit": "kg", "factor": 1.0, "decimals": 3}
 
 
 def set_weight_unit(unit: str = "kg") -> None:
-    """Show weights in plots and tables as ``"kg"`` (default) or ``"g"``.
+    """Kept for old notebooks: every weight in the package is in kilograms.
 
-    Only the display changes: calculations, saved CSVs and density
-    (kg / m^3) stay in kilograms.
+    Only ``"kg"`` is accepted.
     """
-    if unit not in ("kg", "g"):
-        raise ValueError("unit must be 'kg' or 'g'")
-    _WEIGHT.update(unit=unit, factor=1.0 if unit == "kg" else 1000.0,
-                   decimals=3 if unit == "kg" else 0)
+    if unit != "kg":
+        raise ValueError("broilerseg works in kilograms only (unit must be 'kg')")
+    _WEIGHT.update(unit="kg", factor=1.0, decimals=3)
 
 
 def weight_unit() -> str:
-    """Return the current display unit (``"kg"`` or ``"g"``)."""
+    """Return the display unit (always ``"kg"``)."""
     return _WEIGHT["unit"]
 
 
 def weight_factor() -> float:
-    """Return the multiplier from kilograms to the display unit."""
+    """Return the multiplier from kilograms to the display unit (always 1)."""
     return _WEIGHT["factor"]
 
 
 def fmt_weight(kg: float, signed: bool = False) -> str:
-    """Format a weight given in kg, e.g. ``"2.345 kg"`` or ``"2345 g"``."""
+    """Format a weight given in kg, e.g. ``"2.345 kg"``."""
     sign = "+" if signed else ""
     return f"{kg * _WEIGHT['factor']:{sign}.{_WEIGHT['decimals']}f} {_WEIGHT['unit']}"
 

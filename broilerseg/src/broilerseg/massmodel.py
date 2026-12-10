@@ -211,7 +211,9 @@ class MassModel:
 
     def equation(self, unit: str = "kg") -> str:
         """Human-readable equation with the fitted numbers."""
-        f = 1000 if unit == "g" else 1
+        if unit != "kg":
+            raise ValueError("broilerseg works in kilograms only")
+        f = 1
         sc = "one per pixel column" if self.slice_count is None else f"{self.slice_count}"
         return (f"m [{unit}] = {self.a * f:.5g} * V^{self.b:.3f}   with V = pi/4 * sum (p*d_i)^2 "
                 f"* p*w_i  [cm^3];  boundary offset {self.offset_px:+d} px, "

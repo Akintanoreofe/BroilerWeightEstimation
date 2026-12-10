@@ -81,7 +81,7 @@ def plot_model_comparison(report, title: str = "What each part of the equation b
         vals = c[col] * (F if col != "mape" else 1)
         ax.barh(c.model, vals, color=cols)
         for k, v in enumerate(vals):
-            ax.text(v, k, f" {v:.1f}" if U == "g" or col == "mape" else f" {v:.3f}",
+            ax.text(v, k, f" {v:.1f}" if col == "mape" else f" {v:.3f}",
                     va="center", fontsize=8)
         ax.set_xlabel(lab + " (out-of-fold, event level)")
         ax.invert_yaxis()

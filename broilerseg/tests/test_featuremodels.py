@@ -94,3 +94,30 @@ def test_fast_volumes_match_reference():
         fast = _volumes_from_extents(*_column_extents(m), (0.0, 0.05, 0.1), (None, 4, 7, 30))
         for (tr, k), v in fast.items():
             assert np.isclose(v, _volume_px_from_aligned(m, tr, k))
+
+
+def test_methods_a_and_v(fitted, tmp_path):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from broilerseg import viz
+    from broilerseg.segmentation import Instance, SegmentationResult
+
+    ex, feats, scales, _ = fitted
+    reps = fm.fit_methods(feats, scales, progress=False)
+    assert set(reps) == {"A", "V"}
+    assert reps["A"].model.feature == "A" and np.isfinite(reps["A"].model.b)
+    summ = fm.methods_summary(reps)
+    assert summ.set_index("method").slices["A"] == "-"
+    recs = fm.save_methods(reps, ex.records, tmp_path)
+    s2, r2 = fm.load_methods(tmp_path)
+    assert set(r2) == {"A", "V"} and len(s2) == 2
+    fig, table = viz.plot_teacher_student_methods(recs, recs, summ, summ)
+    assert len(table) == 4
+    m = ex.birds[0].mask
+    img = (np.dstack([m * 150] * 3) + 40).astype(np.uint8)
+    inst = Instance("broiler", m, 0.9, (0, 0, 1, 1))
+    for k in ("A", "V"):
+        viz.plot_weight_storyboard(img, SegmentationResult(img.shape[:2], [inst]), inst,
+                                   reps[k].model, 0.1, 1.0)
+    matplotlib.pyplot.close("all")

@@ -165,6 +165,23 @@ First experimental release.
 * `viz` module with 40+ plots; two notebooks; synthetic demo data; CLI.
 
 
+## 0.9.0
+- Methods A (area, m = a A^b) and V (volume, m = a V^b) as the focus: `fit_methods`,
+  `methods_summary`, `save_methods`, `load_methods` (per-method records and equations);
+  `FeatureModel.a/.b` defined for any one-term equation.
+- New plots: `plot_methods_accuracy` and `plot_teacher_student_methods` (metrics printed in
+  every panel), `plot_offset_profile_methods`, `plot_weight_storyboard` (A: offset mask, area
+  and fitted curve; V: the fitted number of slices and cylinders).
+- Notebooks 1 and 3: section 5 defines both equations in full and fits A and V; correlation
+  matrix with the 4-slice volume only; section 6 per-method accuracy and storyboards;
+  Notebook 3 section 7 compares teacher and student for A and for V. The old volume-only
+  search, equation families and density section were removed from the notebooks.
+
+## 0.8.2
+- Kilograms everywhere: the gram display option is removed (`set_weight_unit` accepts only
+  "kg"; `equation()` is kg only); `WEIGHT_UNIT` setting removed from Notebooks 1 and 3;
+  Pi example reports kg. (FlockLabel's `weight_g` columns are still read and converted.)
+
 ## 0.8.1
 - No end trimming by default (`DEFAULT_TRIMS = (0.0,)`); trim removed from Notebooks 1 and 3,
   from plot labels and equations. Offset grid widened to -12 ... +12 px.

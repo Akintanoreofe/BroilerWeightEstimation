@@ -319,38 +319,49 @@ class FeatureModel:
 
     # --- compatibility with MassModel
     @property
+    def feature(self) -> str | None:
+        """The single measurement of a one-term equation (``"A"``, ``"V"``, ...), else None."""
+        if self.fixed_v:
+            return "V"
+        return self.terms[0] if len(self.terms) == 1 else None
+
+    @property
     def a(self) -> float:
-        """``a`` of ``m = a V^b`` for the volume-only families (NaN otherwise)."""
-        if self.fixed_v or tuple(self.terms) == ("V",):
-            return float(np.exp(self.coef["intercept"]))
-        return float("nan")
+        """``a`` of ``m = a x^b`` for one-term equations (``A``, ``V``; NaN otherwise)."""
+        if self.feature is None:
+            return float("nan")
+        return float(np.exp(self.coef["intercept"]))
 
     @property
     def b(self) -> float:
-        """``b`` of ``m = a V^b`` for the volume-only families (NaN otherwise)."""
+        """``b`` of ``m = a x^b`` for one-term equations (NaN otherwise)."""
         if self.fixed_v:
             return 1.0
-        if tuple(self.terms) == ("V",):
-            return float(self.coef["V"])
-        return float("nan")
+        if self.feature is None:
+            return float("nan")
+        return float(self.coef[self.feature])
 
     def predict_from_volume(self, volume_cm3):
-        """Mass from volume; only for the volume-only families."""
-        if np.isnan(self.b):
-            raise ValueError(f"family {self.family} needs more than the volume")
+        """Mass from volume; only for the volume equations."""
+        if self.feature != "V":
+            raise ValueError(f"equation {self.family} is not a volume equation")
         return self.a * np.asarray(volume_cm3, float) ** self.b
 
     def effective_density(self, volume_cm3: float | None = None) -> float:
-        """Density (kg/m^3) for ``V, b=1``; at ``volume_cm3`` for ``V`` with b != 1."""
+        """Density (kg/m^3) of a volume equation (at ``volume_cm3`` when b != 1)."""
+        if self.feature != "V":
+            return float("nan")
         if self.b == 1.0:
             return self.a * 1e6
-        if volume_cm3 is not None and np.isfinite(self.b):
+        if volume_cm3 is not None:
             return self.a * volume_cm3 ** (self.b - 1) * 1e6
         return float("nan")
 
     def equation(self, unit: str = "kg") -> str:
         """Human-readable equation with the fitted numbers."""
-        f = 1000 if unit == "g" else 1
+        if unit != "kg":
+            raise ValueError("broilerseg works in kilograms only")
+        f = 1
         c = self.coef
         parts = [f"{np.exp(c['intercept']) * f:.5g}"]
         if self.fixed_v:
@@ -722,3 +733,86 @@ def slice_effect(report: FeatureFitReport, corr_table: pd.DataFrame) -> pd.DataF
     out = pd.DataFrame(rows).merge(best, on="slice_count", how="left")
     out["_o"] = out.slice_count.map(lambda v: np.inf if v == "per-column" else v)
     return out.sort_values("_o").drop(columns="_o").reset_index(drop=True)
+
+
+# ----------------------------------------------------------------------- methods A and V
+METHODS = ("A", "V")
+METHOD_NAMES = {"A": "Area method: m = a A^b", "V": "Volume method: m = a V^b"}
+
+
+def fit_methods(features: pd.DataFrame, scales: pd.DataFrame, methods=METHODS,
+                **kwargs) -> dict[str, FeatureFitReport]:
+    """Fit each method separately (its own offset, slices, calibration, ``a`` and ``b``).
+
+    ``methods`` are family names, normally ``("A", "V")``; ``kwargs`` go to
+    :func:`fit_feature_models` (``select_by``, ``ridge``, ``robust``, ``nested`` ...).
+    Each report's ``nested`` dict is the honest error of that method's own search.
+    """
+    out = {}
+    for m in methods:
+        if m not in FAMILIES:
+            raise ValueError(f"unknown method {m!r}; choose from {list(FAMILIES)}")
+        out[m] = fit_feature_models(features, scales, families=[m], **kwargs)
+    return out
+
+
+def methods_summary(reports: dict[str, FeatureFitReport]) -> pd.DataFrame:
+    """One row per method: fitted equation, settings and cross-validated / nested errors."""
+    rows = []
+    for m, r in reports.items():
+        mod = r.model
+        best = r.table.iloc[0]
+        rows.append({"method": m, "equation": METHOD_NAMES.get(m, m), "a": mod.a, "b": mod.b,
+                     "offset_px": mod.offset_px,
+                     "slices": (("per column" if mod.slice_count is None else mod.slice_count)
+                                if mod.feature == "V" else "-"),
+                     "calibration": f"{mod.calib_method} / {mod.calib_scope}",
+                     "events": r.n_events, "cv_mape": best.cv_mape, "cv_rmse_kg": best.cv_rmse_kg,
+                     "cv_r2": best.cv_r2, "nested_mape": r.nested.get("mape", np.nan),
+                     "nested_rmse_kg": r.nested.get("rmse_kg", np.nan),
+                     "nested_r2": r.nested.get("r2", np.nan),
+                     "nested_within_10pct": r.nested.get("within_10pct", np.nan)})
+    return pd.DataFrame(rows)
+
+
+def save_methods(reports: dict[str, FeatureFitReport], records: pd.DataFrame, out_dir,
+                 extra: dict | None = None) -> dict[str, pd.DataFrame]:
+    """Write ``records_fitted_<m>.csv``, ``equation_<m>.json`` and ``methods_summary.csv``.
+
+    Returns the fitted records of every method (``pred_kg`` out-of-fold).
+    """
+    import json
+    from pathlib import Path
+
+    out = Path(out_dir).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    summ = methods_summary(reports).set_index("method")
+    fitted = {}
+    for m, r in reports.items():
+        fitted[m] = fitted_records_features(r, records)
+        fitted[m].to_csv(out / f"records_fitted_{m}.csv", index=False)
+        info = {**r.model.as_dict(), "method": m,
+                **{k: (float(v) if isinstance(v, (int, float, np.floating)) else v)
+                   for k, v in summ.loc[m].items() if k not in ("a", "b")},
+                **(extra or {})}
+        (out / f"equation_{m}.json").write_text(json.dumps(info, indent=2, default=str))
+    summ.reset_index().to_csv(out / "methods_summary.csv", index=False)
+    return fitted
+
+
+def load_methods(out_dir) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
+    """Read what :func:`save_methods` wrote (empty if the folder has no method files)."""
+    from pathlib import Path
+
+    d = Path(out_dir).expanduser()
+    if not (d / "methods_summary.csv").is_file():
+        return pd.DataFrame(), {}
+    summ = pd.read_csv(d / "methods_summary.csv")
+    recs = {}
+    for m in summ.method:
+        f = d / f"records_fitted_{m}.csv"
+        if f.is_file():
+            r = pd.read_csv(f)
+            r["event_id"] = r.event_id.astype(str)
+            recs[m] = r
+    return summ, recs

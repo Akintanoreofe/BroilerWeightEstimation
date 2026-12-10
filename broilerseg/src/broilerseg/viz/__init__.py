@@ -48,6 +48,13 @@ from broilerseg.viz.mass_model import (
     plot_nested_choices,
     plot_parameter_sensitivity,
 )
+from broilerseg.viz.methods import (
+    event_metrics,
+    plot_methods_accuracy,
+    plot_offset_profile_methods,
+    plot_teacher_student_methods,
+    plot_weight_storyboard,
+)
 from broilerseg.viz.metrics import (
     plot_accuracy_overview,
     plot_error_analysis,
@@ -106,6 +113,11 @@ from broilerseg.viz.volume import (
 )
 
 __all__ = [
+    "event_metrics",
+    "plot_methods_accuracy",
+    "plot_offset_profile_methods",
+    "plot_teacher_student_methods",
+    "plot_weight_storyboard",
     "plot_correlation_matrix",
     "plot_family_comparison",
     "plot_feature_scatter",
